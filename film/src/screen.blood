@@ -1,0 +1,72 @@
+/// Shows a real frame of the program: reads what `splatter frame` prints and draws every cell.
+namespace film
+
+const CW: i64 = 12
+const CH: i64 = 20
+
+fn number(b: [u8], mut i: u64) -> u32 {
+    let n = 0u32
+    while i < b.len && b[i] >= 48 && b[i] <= 57 { n = n * 10 + (b[i] - 48).to_u32(); i += 1 }
+    n
+}
+
+/// Which quarters of a cell a block character fills: 1 top left, 2 top right, 4 bottom left, 8 bottom right.
+fn quarters(c: u32) -> u32 {
+    match c {
+        0x2598 => 1, 0x259d => 2, 0x2580 => 3, 0x2596 => 4, 0x258c => 5, 0x259e => 6, 0x259b => 7, 0x2597 => 8,
+        0x259a => 9, 0x2590 => 10, 0x259c => 11, 0x2584 => 12, 0x2599 => 13, 0x259f => 14, 0x2588 => 15, _ => 0,
+    }
+}
+
+pub fn Picture.terminal(mut p: Picture, text: str, x0: i64, y0: i64) {
+    let b: [u8] = text
+    let i = 0u64
+    let x = x0
+    let y = y0
+    let fg = 0xf2f2f2u32
+    let bg = 0x0a0a0au32
+    while i < b.len {
+        let c = b[i].to_u32()
+        if c == 27 {
+            // ESC [ numbers m
+            i += 2
+            let args = Vec.new<u32>()
+            while i < b.len && b[i] != 109 { args.push(number(b, mut i)); if b[i] == 59 { i += 1 } }
+            i += 1
+            for k in 0..args.len() {
+                if k + 4 < args.len() && args[k + 1] == 2 {
+                    let rgb = (args[k + 2] << 16) | (args[k + 3] << 8) | args[k + 4]
+                    if args[k] == 38 { fg = rgb }
+                    if args[k] == 48 { bg = rgb }
+                }
+            }
+            continue
+        }
+        if c == 10 { x = x0; y += CH; i += 1; continue }
+        let more = if c >= 0xf0 { 3u64 } else if c >= 0xe0 { 2 } else if c >= 0xc0 { 1 } else { 0 }
+        let code = if more == 0 { c } else { c & (0x3f >> more.to_u32()) }
+        for k in 0..more { code = (code << 6) | (b[i + 1 + k].to_u32() & 0x3f) }
+        i += 1 + more
+        let hot = if (fg >> 16) > 200 && (fg & 255) < 130 { 0.35 } else { 0.05f32 }
+        if bg != 0x0a0a0a { p.fill(x, y, CW, CH, bg, 1.0, if (bg >> 16) > 200 && (bg & 255) < 130 { 0.35 } else { 0.0 }) }
+        let q = quarters(code)
+        if q != 0 {
+            for k in 0..4i64 {
+                if (q >> k.to_u32()) & 1 == 1 { p.fill(x + k % 2 * CW / 2, y + k / 2 * CH / 2, CW / 2, CH / 2, fg, 1.0, hot) }
+            }
+        } else if code >= 0x2800 && code < 0x2900 {
+            let m = code - 0x2800
+            let at: [(i64, i64); 8] = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)]
+            for k in 0..8u64 {
+                if (m >> k.to_u32()) & 1 == 1 { let (dx, dy) = at[k]; p.fill(x + 1 + dx * 6, y + 1 + dy * 5, 4, 4, fg, 1.0, 0.5) }
+            }
+        } else if code == 0x25cf { p.fill(x + 3, y + 6, 7, 9, fg, 1.0, hot); p.fill(x + 2, y + 7, 9, 7, fg, 1.0, 0.0) }
+        else if code == 0x2500 { p.fill(x, y + 9, CW, 1, fg) }
+        else if code == 0x258f { p.fill(x, y, 2, CH, fg) }
+        else if code == 0x2595 { p.fill(x + CW - 2, y, 2, CH, fg) }
+        else if code > 32 && code < 127 {
+            for gy in 0..7u64 { for gx in 0..5u64 { if dot_at(code.to_u8(), gx, gy) { p.fill(x + 1 + gx.to_i64() * 2, y + 3 + gy.to_i64() * 2, 2, 2, fg, 1.0, hot * 0.6) } } }
+        }
+        x += CW
+    }
+}

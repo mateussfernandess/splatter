@@ -1,0 +1,192 @@
+/// The film, bar by bar. 100 beats a minute: a beat is 0.6 s and a bar is 2.4 s.
+namespace film
+
+pub const FPS: u64 = 60
+pub const BAR: f32 = 2.4
+pub const LENGTH: f32 = 25.2
+
+/// Where the stains of the third and fourth bars land, in wall units: x, y and radius.
+const HITS: [(f32, f32, f32); 17] = [
+    (88.0, 40.0, 17.0), (42.0, 28.0, 11.0), (136.0, 30.0, 12.0), (22.0, 58.0, 9.0), (150.0, 62.0, 13.0), (64.0, 62.0, 8.0),
+    (112.0, 66.0, 9.5), (14.0, 20.0, 7.0), (165.0, 20.0, 8.0), (66.0, 14.0, 7.0), (112.0, 12.0, 6.5), (38.0, 48.0, 5.5),
+    (128.0, 50.0, 6.0), (30.0, 74.0, 6.0), (90.0, 72.0, 6.0), (160.0, 42.0, 5.0), (80.0, 20.0, 5.0),
+]
+
+/// When stain `i` lands.
+pub fn hit_time(i: u64) -> f32 { if i == 0 { BAR } else { BAR * 1.5 + (i - 1).to_f32() * 0.3 } }
+
+/// When letter `i` of the name lands.
+pub fn letter_time(i: u64) -> f32 { BAR * 7.0 + i.to_f32() * 0.3 }
+
+fn clamp01(v: f32) -> f32 { std.f32.max(0.0, std.f32.min(1.0, v)) }
+
+/// 0 before `from`, 1 after `from + long`.
+fn ramp(t: f32, from: f32, long: f32) -> f32 { clamp01((t - from) / long) }
+
+fn typed(t: f32, from: f32) -> u64 { std.f32.max(0.0, (t - from) * 30.0).to_u64() }
+
+/// Paints the wall as glowing dots.
+fn hang(mut p: Picture, a: splatter.Wall, dx: i64, dy: i64, light: f32 = 1.0) {
+    let dot = W / a.w
+    let side = dot.to_i64()
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let ink = a.ink[y * a.w + x].to_u64()
+            if ink == 0 { continue }
+            let c = splatter.INKS[ink]
+            let s = if ink >= 4 { side } else { side - 1 }
+            let shine = [0.0f32, 0.0, 0.04, 0.12, 0.42, 0.62, 0.75, 0.9][ink]
+            p.fill((x * dot).to_i64() + dx, (y * dot).to_i64() + dy, s, s, c, light, shine)
+        }
+    }
+}
+
+/// A knock that dies away: where the camera is `since` seconds after a hit.
+fn shake(since: f32, force: f32) -> (i64, i64) {
+    if since < 0.0 || since > 0.5 { return (0, 0) }
+    let k = force * std.f32.exp(-since * 9.0)
+    ((k * std.f32.sin(since * 95.0)).to_i64() * 4, (k * std.f32.cos(since * 80.0)).to_i64() * 4)
+}
+
+fn bump(u: f32, c: f32, w: f32, h: f32) -> f32 { h * std.f32.exp(-((u - c) / w) * ((u - c) / w)) }
+
+/// One heartbeat, `u` seconds from its peak.
+fn beat(u: f32) -> f32 {
+    bump(u, 0.00, 0.016, 1.0) - bump(u, 0.05, 0.016, 0.32) - bump(u, -0.045, 0.014, 0.15) + bump(u, 0.20, 0.035, 0.16)
+}
+
+fn heart(mut p: Picture, t: f32, y0: f32, tall: f32, beats: Vec<f32>, until: f32) {
+    let head = t * 520.0
+    let last = y0
+    for x in 0..W {
+        let xf = x.to_f32()
+        if xf > head { break }
+        let at = xf / 520.0
+        let v = 0.0f32
+        for b in beats { if b < until { v += beat(at - b) } }
+        let y = y0 - v * tall
+        let lo = std.f32.min(y, last) - 2.0
+        let hi = std.f32.max(y, last) + 2.0
+        last = y
+        let old = clamp01((head - xf) / 1100.0)
+        let hot = clamp01(1.0 - (head - xf) / 90.0)
+        p.fill(x.to_i64(), lo.to_i64(), 2, (hi - lo).to_i64() + 1, splatter.mix_ink(0xdc1f3a, 0xffe0e0, hot), 1.0 - old * 0.7, 0.9 - old * 0.5)
+    }
+    if head < W.to_f32() { p.fill(head.to_i64() - 4, last.to_i64() - 4, 9, 9, 0xfff4f2, 1.0, 2.5) }
+}
+
+fn wall() -> splatter.Wall { splatter.Wall.new(W / 4, H / 4, 1.0) }
+
+fn stains(mut a: splatter.Wall, t: f32, dry: f32) {
+    let n = 0u64
+    for i in 0..HITS.len { if t >= hit_time(i) { n = i + 1 } }
+    for i in 0..n {
+        let (x, y, r) = HITS[i]
+        let age = t - hit_time(i)
+        let grow = 1.0 - std.f32.exp(-age * 7.0)
+        a.splat(splatter.hash_of("film $i"), x, y, r, std.f32.exp(-age * dry), clamp01(grow))
+    }
+}
+
+fn name(mut p: Picture, word: str, t: f32, light: f32) {
+    let a = wall()
+    let b: [u8] = word
+    let pitch = 152.0 / b.len.to_f32()
+    let left = (a.width() - 152.0) / 2.0 + pitch * 0.17
+    let knock = (0i64, 0i64)
+    for i in 0..b.len {
+        let since = t - letter_time(i)
+        if since < 0.0 { continue }
+        let x = left + i.to_f32() * pitch
+        pour(mut a, b[i], x, 24.0, pitch * 0.66, 36.0, 3.3, clamp01(since * 7.0), 0.80 + 0.20 * std.f32.exp(-since * 1.5))
+        // It splashes when it lands, and then it runs.
+        let s = splatter.hash_of("letter $i")
+        for _ in 0..9 {
+            let turn = splatter.roll(mut s) * 6.2831855
+            let far = (9.0 + splatter.roll(mut s) * 17.0) * clamp01(since * 6.0)
+            let size = 0.35 + splatter.roll(mut s) * 0.75
+            a.drop(x + pitch * 0.33 + std.f32.cos(turn) * far, 42.0 + std.f32.sin(turn) * far * 1.25, size, 0.8)
+        }
+        for _ in 0..2 {
+            let at = splatter.roll(mut s)
+            let long = (4.0 + splatter.roll(mut s) * splatter.roll(mut s) * 26.0) * clamp01((since - 0.25) * 0.55)
+            a.drip(x + at * pitch * 0.62, 59.0, long, 0.75 + splatter.roll(mut s) * 0.7, 0.9)
+        }
+        if since < 0.5 { knock = shake(since, 1.8) }
+    }
+    a.develop()
+    let (dx, dy) = knock
+    hang(mut p, a, dx, dy, light)
+}
+
+/// The real program, following its made-up session.
+fn program(mut p: Picture, t: f32, from: f32) {
+    let c = splatter.Case {}
+    let d = splatter.Demo.new(splatter.DEMO_BASE)
+    let steps = 118u64 + ((t - from) * 7.0).to_u64()
+    for _ in 0..steps { for l in d.next() { c.feed(l) } }
+    let rows = splatter.frame_text(c, splatter.Look { now_ms: c.last_ms, live: false }, 104, 29)
+    p.terminal(rows, 16, 14)
+}
+
+pub fn frame(n: u64) -> Vec<u8> {
+    let t = n.to_f32() / FPS.to_f32()
+    let p = Picture.new()
+    let mid = (W / 2).to_i64()
+    let fade = ramp(t, 0.0, 0.3) * (1.0 - ramp(t, LENGTH - 0.7, 0.6))
+    if t < BAR {
+        heart(mut p, t, 330.0, 190.0, [0.45, 1.05, 1.65], 9.0)
+        p.caption(mid, 560, 5, "YOU ASKED FOR A *SMALL FIX*.", typed(t, 0.35))
+    } else if t < BAR * 5.0 {
+        // The stains, and in the fifth bar the ceiling.
+        let a = wall()
+        stains(mut a, t, 0.35)
+        let red = t - BAR * 4.0
+        if red > 0.0 {
+            let s = splatter.hash_of("ceiling")
+            let x = 0.0f32
+            while x < a.width() {
+                let late = splatter.roll(mut s) * 0.5
+                let u = splatter.roll(mut s)
+                let long = (10.0 + u * u * 74.0) * clamp01((red - late) * 0.75)
+                a.drip(x, -4.0, long, 0.9 + splatter.roll(mut s) * 1.3, 1.0)
+                x += 1.4 + splatter.roll(mut s) * 3.6
+            }
+        }
+        a.develop()
+        let since = 9.0f32
+        let force = 2.0f32
+        for i in 0..HITS.len { let u = t - hit_time(i); if u >= 0.0 && u < since { since = u; force = if i == 0 { 7.0 } else { 2.2 } } }
+        if red > 0.0 && red < 0.6 { since = red; force = 6.0 }
+        let (dx, dy) = shake(since, force)
+        hang(mut p, a, dx, dy)
+        p.shade(580, 96, 0.80)
+        let files = 0u64
+        for i in 0..HITS.len { if t >= hit_time(i) { files += 1 } }
+        if red > 0.0 { p.caption(mid, 612, 5, "*THE TESTS ARE BLEEDING*") }
+        else if files == 1 { p.caption(mid, 612, 5, "THE AGENT EDITED *1 FILE*.") }
+        else { p.caption(mid, 612, 5, "THE AGENT EDITED *$files FILES*.") }
+    } else if t < BAR * 7.0 {
+        program(mut p, t, BAR * 5.0)
+        let open = ramp(t, BAR * 5.0, 0.35)
+        // It opens like an eye.
+        let shut = ((1.0 - open) * (1.0 - open) * 360.0).to_i64()
+        p.fill(0, 0, W.to_i64(), shut, 0x050505)
+        p.fill(0, H.to_i64() - shut, W.to_i64(), shut, 0x050505)
+        if t > BAR * 5.0 + 0.5 {
+                        let first = t < BAR * 6.0
+            p.caption(mid, 638, 4, if first { "SEE *WHERE IT HURTS*, WHILE IT HAPPENS." } else { "EDITS, TOKENS, ERRORS, TESTS, *COMMITS*." }, typed(t, if first { BAR * 5.0 + 0.5 } else { BAR * 6.0 }))
+        }
+    } else {
+        let end = ramp(t, BAR * 9.0, 0.5)
+        name(mut p, "SPLATTER", t, 1.0 - end * 0.35)
+        if t < BAR * 9.0 {
+            if t > BAR * 8.0 { p.caption(mid, 610, 4, "A LIVE WALL FOR YOUR *VIBECODING* SESSION", typed(t, BAR * 8.0)) }
+        } else {
+            p.shade(556, 130, 0.72)
+            p.caption(mid, 580, 4, "EVERY PIXEL AND NOTE OF THIS VIDEO: *BLOOD*", typed(t, BAR * 9.0))
+            if t > BAR * 9.0 + 1.2 { p.caption(mid, 640, 4, "github.com/mateussfernandess/splatter", typed(t, BAR * 9.0 + 1.2)) }
+        }
+    }
+    p.develop(fade)
+}

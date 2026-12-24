@@ -48,12 +48,12 @@ fn span(lo: f32, hi: f32, unit: f32, n: u64) -> (u64, u64) {
     (from, std.num.max(from, to))
 }
 
-fn Wall.raise(mut a: Wall, i: u64, z: f32, wet: f32) {
+pub fn Wall.raise(mut a: Wall, i: u64, z: f32, wet: f32) {
     if z > a.z[i] { a.z[i] = z; a.wet[i] = wet }
 }
 
 /// A round drop at `cx`, `cy`.
-fn Wall.drop(mut a: Wall, cx: f32, cy: f32, r: f32, wet: f32) {
+pub fn Wall.drop(mut a: Wall, cx: f32, cy: f32, r: f32, wet: f32) {
     if r <= 0.05 { return }
     let (x0, x1) = span(cx - r, cx + r, a.ux, a.w)
     let (y0, y1) = span(cy - r, cy + r, a.uy, a.h)
@@ -68,7 +68,7 @@ fn Wall.drop(mut a: Wall, cx: f32, cy: f32, r: f32, wet: f32) {
 }
 
 /// A run of blood going down from `cx`, `cy`, thin in the middle and heavy at the tip.
-fn Wall.drip(mut a: Wall, cx: f32, cy: f32, len: f32, r: f32, wet: f32) {
+pub fn Wall.drip(mut a: Wall, cx: f32, cy: f32, len: f32, r: f32, wet: f32) {
     if len <= 0.1 { return }
     let (x0, x1) = span(cx - r * 1.6, cx + r * 1.6, a.ux, a.w)
     let (y0, y1) = span(cy, cy + len, a.uy, a.h)
@@ -236,7 +236,7 @@ pub fn place(t: Stain, r: f32, wall_w: f32) -> (f32, f32) {
 }
 
 /// Blood running from the ceiling: the tests are failing.
-fn Wall.curtain(mut a: Wall, seed: u64) {
+pub fn Wall.curtain(mut a: Wall, seed: u64) {
     let s = seed
     let x = 0.0f32
     while x < a.width() {
@@ -260,4 +260,15 @@ pub fn Wall.draw(mut a: Wall, c: Case, grow: (u64) -> f32) {
         a.splat(t.seed, x, y, r, wetness(c, t), grow(i))
     }
     a.develop()
+}
+
+/// `a` moving to `b` as `k` goes from 0 to 1.
+pub fn mix_ink(a: u32, b: u32, k: f32) -> u32 {
+    let out = 0u32
+    for i in 0..3u32 {
+        let x = ((a >> (i * 8)) & 255).to_f32()
+        let y = ((b >> (i * 8)) & 255).to_f32()
+        out |= (x + (y - x) * k).to_u32() << (i * 8)
+    }
+    out
 }

@@ -1,0 +1,61 @@
+/// The sound: a heart, a room, and something wrong in D minor.
+namespace film
+
+fn ns(t: f32) -> u64 { (t * 1000.0).to_u64() * 1_000_000 }
+
+pub fn sound() -> Vec<u8> {
+    let g = audio.Groove.straight(100.0)
+    let sc = audio.Score.new(g, audio.Key.d_minor(), ns(LENGTH))
+    sc.master_target(-14.0, -1.2)
+    sc.space(2.4, 18.0, 0.55, 1.2)
+    let kit = audio.Rack.braun_kit()
+    let sub = audio.Rack.warm_analog_sub()
+    let glass = audio.Rack.glass_fm_pluck().room(0.8)
+    // The heart: lub, dub, and the monitor's beep.
+    for b in [0.45f32, 1.05, 1.65] {
+        sc.boom(audio.BoomSpec { at_ns: ns(b), midi: 33.0, vel: 0.42, decay_ms: 170.0, punch: 0.35, grit: 0.1, room: 0.15 })
+        sc.boom(audio.BoomSpec { at_ns: ns(b + 0.17), midi: 30.0, vel: 0.26, decay_ms: 150.0, punch: 0.25, grit: 0.1, room: 0.15 })
+        sc.glass(audio.GlassSpec { rack: glass, at_ns: ns(b), midi: 86.0, vel: 0.28 })
+    }
+    // One hit, then the rest of them.
+    sc.boom(audio.BoomSpec { at_ns: ns(hit_time(0)), midi: 26.0, vel: 1.0, decay_ms: 1300.0, grit: 0.7 })
+    sc.braam(audio.BraamSpec { at_ns: ns(hit_time(0)), dur_ns: ns(1.1), midi: 38.0, vel: 0.55, swell_ms: 90.0 })
+    for i in 1..17u64 { sc.boom(audio.BoomSpec { at_ns: ns(hit_time(i)), midi: if i % 4 == 1 { 26.0 } else { 38.0 }, vel: if i % 4 == 1 { 0.62 } else { 0.34 }, decay_ms: 210.0, punch: 0.95, grit: 0.5, room: 0.35 }) }
+    sc.drums(kit, audio.PadRole.ClosedHat, 3, 4, "x.x.x.x.x.x.x.x.", "7364736473647364")
+    sc.bass(sub, 3, 4, "1~~1..1~3~~1..6~", "9..7..8.8..7..8.", 1, 12.0)
+    // The ceiling gives way.
+    sc.riser_ns(audio.Rack.tension_riser(), ns(BAR * 3.0), ns(BAR * 4.0), -9.0)
+    sc.boom(audio.BoomSpec { at_ns: ns(BAR * 4.0), midi: 25.0, vel: 1.0, decay_ms: 1700.0 })
+    sc.braam(audio.BraamSpec { at_ns: ns(BAR * 4.0), dur_ns: ns(2.2), midi: 26.0, vel: 0.95, swell_ms: 240.0 })
+    // The program at work.
+    sc.drums(kit, audio.PadRole.Kick, 6, 7, "x...x...x...x...", "9...8...9...8...")
+    sc.drums(kit, audio.PadRole.ClosedHat, 6, 7, "..x...x...x...xx", "..7...7...7...75")
+    sc.drums(kit, audio.PadRole.Rim, 6, 7, "....x.......x..x", "....7.......8..4")
+    sc.bass(sub, 6, 7, "1~.1..1.3~.3..6.", "8..6..7.8..6..7.", 1, 10.0)
+    sc.pluck(glass, 6, 7, "1..5..8..5..3.5.", "6..5..7..5..5.6.", 4)
+    sc.riser_ns(audio.Rack.tension_riser(), ns(BAR * 6.0), ns(BAR * 7.0), -11.0)
+    // Eight letters, eight blows.
+    for i in 0..8u64 {
+        sc.boom(audio.BoomSpec { at_ns: ns(letter_time(i)), midi: [26.0f32, 26.0, 29.0, 26.0, 31.0, 29.0, 33.0, 38.0][i], vel: 0.70, decay_ms: 300.0, punch: 0.95, grit: 0.7, room: 0.5 })
+    }
+    sc.drums(kit, audio.PadRole.Clap, 8, 8, "............x.xx", "............6.78")
+    sc.boom(audio.BoomSpec { at_ns: ns(BAR * 8.0), midi: 26.0, vel: 1.0, decay_ms: 1600.0 })
+    sc.braam(audio.BraamSpec { at_ns: ns(BAR * 8.0), dur_ns: ns(2.1), midi: 38.0, vel: 0.75, swell_ms: 120.0, dissonant_st: 0.0 })
+    sc.drums(kit, audio.PadRole.Kick, 9, 9, "x...x...x...x.x.", "9...8...9...8.7.")
+    sc.drums(kit, audio.PadRole.Rim, 9, 9, "....x.......x...", "....8.......8...")
+    sc.drums(kit, audio.PadRole.ClosedHat, 9, 9, "x.xxx.x.x.xxx.x.", "7.467.6.7.467.6.")
+    sc.bass(sub, 9, 9, "1~~1..1~3~~1..6~", "9..7..8.8..7..8.", 1, 12.0)
+    sc.pluck(glass, 9, 9, "8..5..3..5..8.9.", "7..6..6..6..7.7.", 4)
+    sc.boom(audio.BoomSpec { at_ns: ns(BAR * 9.0), midi: 26.0, vel: 0.95, decay_ms: 2200.0 })
+    sc.glass(audio.GlassSpec { rack: glass, at_ns: ns(BAR * 9.0), midi: 74.0, vel: 0.40 })
+    sc.glass(audio.GlassSpec { rack: glass, at_ns: ns(BAR * 9.0 + 1.2), midi: 81.0, vel: 0.34 })
+    sc.tail_fade(ns(LENGTH - 1.4))
+    let buf = sc.bounce(audio.KitBank.empty())
+    let out = Vec.with_capacity<u8>(buf.samples.len() * 2)
+    for s in buf.samples {
+        let v = (std.f32.max(-1.0, std.f32.min(1.0, s)) * 32767.0).to_i32().to_u32()
+        out.push((v & 255).to_u8())
+        out.push(((v >> 8) & 255).to_u8())
+    }
+    out
+}

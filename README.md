@@ -12,6 +12,12 @@
 
 <img src="docs/assets/demo.gif" alt="Splatter following a session live" width="100%">
 
+<div align="center">
+
+**[▶ Watch the film](docs/splatter.mp4)**, 25 seconds, with sound. [A Blood program](film/src/story.blood) drew it and played it.
+
+</div>
+
 You asked for a small fix. Forty minutes later the agent has touched seventeen files. Splatter opens beside your Claude Code session and shows where the blood is.
 
 - **Every edited file is a stain.** It grows with each edit, stays wet while the agent works on it and dries when the agent moves on.
@@ -93,6 +99,17 @@ All of it is Blood: the transcript reader, the terminal, the lighting and the PN
 blood test     # the tests
 blood check    # types and ownership
 ```
+
+### The film
+
+[`film/`](film) is a program too. It draws 1,512 frames, reuses the wall and the real panel, composes the music with Blood's `audio` package, encodes the picture with its `ffv1` package and writes the video file. On four cores that takes 30 seconds:
+
+```sh
+blood build film.main -o film-maker
+./film-maker splatter.mkv
+```
+
+The result is lossless and 600 MB, so FFmpeg squeezed it into the MP4 above. That is the only step that isn't Blood.
 
 Blood is early pre-alpha, so expect this to need changes when the language moves.
 
