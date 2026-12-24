@@ -1,7 +1,7 @@
 /// The command line.
 namespace splatter
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 const HELP: str = r#"splatter: a live forensic wall for your Claude Code session
 
 usage:
