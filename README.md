@@ -83,6 +83,10 @@ Splatter reads the transcripts Claude Code writes to `~/.claude/projects`. **It 
 
 ## How it's made
 
+<img src="docs/assets/languages.svg" alt="Languages: Blood 100%" width="420">
+
+GitHub can't say it yet, so we will.
+
 All of it is Blood: the transcript reader, the terminal, the lighting and the PNG. Each stain is a height map of soft-joined shapes, lit from the top left and dithered down to eight inks. There is no C and no graphics library.
 
 ```sh
