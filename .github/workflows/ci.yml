@@ -45,7 +45,7 @@ jobs:
         run: |
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
           & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION -SkipDoctor
-          "$HOME\.blood\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - name: Link the static C runtime
         if: runner.os == 'Windows'

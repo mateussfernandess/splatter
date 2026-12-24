@@ -6,7 +6,7 @@
 
 [Install](#install) · [Use it](#use-it) · [Claude Code skill](#claude-code-skill) · [What it counts](#what-it-counts)
 
-[![ci](https://github.com/mateussfernandess/splatter/actions/workflows/ci.yml/badge.svg)](https://github.com/mateussfernandess/splatter/actions/workflows/ci.yml)
+[![ci](https://github.com/mateussfernandess/splatter/actions/workflows/ci.yml/badge.svg)](https://github.com/mateussfernandess/splatter/actions/workflows/ci.yml) [![made in Blood](https://img.shields.io/badge/made%20in-Blood-dc1f3a?labelColor=0a0a0a)](https://github.com/anomalyco/blood) [![MIT](https://img.shields.io/badge/license-MIT-8a8a8a?labelColor=0a0a0a)](LICENSE)
 
 </div>
 
