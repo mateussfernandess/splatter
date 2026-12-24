@@ -20,8 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # An old Ubuntu on purpose: a program built on a new one asks for its newer glibc.
-          - { os: ubuntu-22.04, name: linux-x64 }
+          # Not the latest on purpose: a program built there asks for its newer glibc. This is the
+          # oldest Ubuntu with a Clang that Blood takes.
+          - { os: ubuntu-24.04, name: linux-x64 }
           - { os: macos-latest, name: macos-arm64 }
           - { os: windows-latest, name: windows-x64 }
     runs-on: ${{ matrix.os }}
@@ -78,6 +79,13 @@ jobs:
           ./splatter frame --demo 140 --size 120x36 > frame.txt
           test "$(wc -l < frame.txt)" -eq 36
           ./splatter poster poster-${{ matrix.name }}.png --demo 140
+
+      - name: Runs on Ubuntu 22.04 and Debian 12 too
+        if: runner.os == 'Linux'
+        run: |
+          need=$(objdump -T splatter | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+          echo "needs $need"
+          test "$(printf '%s\n' "$need" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35
 
       - name: Pack
         shell: bash
