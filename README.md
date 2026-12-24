@@ -113,6 +113,8 @@ The result is lossless and 600 MB, so FFmpeg squeezed it into the MP4 above. Tha
 
 Blood is early pre-alpha, so expect this to need changes when the language moves.
 
+See also [Drawblood](https://github.com/mateussfernandess/drawblood), a snipping tool for Windows, also in Blood.
+
 ## Not affiliated
 
 A fan project with a nod to a certain blood-spatter analyst from Miami. Not affiliated with Anomaly, Anthropic or the owners of any TV show. [MIT](LICENSE).
