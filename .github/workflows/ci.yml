@@ -20,7 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, name: linux-x64 }
+          # An old Ubuntu on purpose: a program built on a new one asks for its newer glibc.
+          - { os: ubuntu-22.04, name: linux-x64 }
           - { os: macos-latest, name: macos-arm64 }
           - { os: windows-latest, name: windows-x64 }
     runs-on: ${{ matrix.os }}
