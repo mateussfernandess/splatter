@@ -1,0 +1,263 @@
+/// The wall: stains as wet, lit volumes, drawn with a few inks and an ordered dither.
+namespace splatter
+
+/// Darkest to brightest. Index 0 is the bare wall.
+pub const INKS: [u32; 8] = [0x0a0a0a, 0x2b070d, 0x560c18, 0x8f1426, 0xdc1f3a, 0xff5a70, 0xffb3bd, 0xfff4f2]
+
+const BAYER: [f32; 16] = [
+    0.03, 0.53, 0.16, 0.66, 0.78, 0.28, 0.91, 0.41, 0.22, 0.72, 0.09, 0.59, 0.97, 0.47, 0.84, 0.34,
+]
+
+const TAU: f32 = 6.2831855
+
+/// Heights in wall units and how wet each spot is. One wall unit is 1% of the wall's height.
+pub struct Wall {
+    w: u64,
+    h: u64,
+    /// Size of one pixel in wall units. Terminal quadrants are half as wide as they are tall.
+    ux: f32,
+    uy: f32,
+    z: Vec<f32>,
+    wet: Vec<f32>,
+    ink: Vec<u8>,
+}
+
+/// `aspect` is a pixel's width divided by its height.
+pub fn Wall.new(w: u64, h: u64, aspect: f32) -> Wall {
+    let uy = 100.0 / std.num.max(h, 1).to_f32()
+    let z = Vec.with_capacity<f32>(w * h)
+    let wet = Vec.with_capacity<f32>(w * h)
+    let ink = Vec.with_capacity<u8>(w * h)
+    for _ in 0..w * h { z.push(0.0); wet.push(0.0); ink.push(0) }
+    Wall { w, h, ux: uy * aspect, uy, z, wet, ink }
+}
+
+pub fn Wall.width(a: Wall) -> f32 { a.w.to_f32() * a.ux }
+
+pub fn Wall.wipe(mut a: Wall) {
+    for x in mut a.z { x = 0.0 }
+    for x in mut a.wet { x = 0.0 }
+}
+
+/// Pixel range covering `lo..hi` wall units, cut to `n` pixels.
+fn span(lo: f32, hi: f32, unit: f32, n: u64) -> (u64, u64) {
+    let a = std.f32.floor(lo / unit)
+    let b = std.f32.floor(hi / unit) + 2.0
+    let from = if a < 0.0 { 0u64 } else { std.num.min(a.to_u64(), n) }
+    let to = if b < 0.0 { 0u64 } else { std.num.min(b.to_u64(), n) }
+    (from, std.num.max(from, to))
+}
+
+fn Wall.raise(mut a: Wall, i: u64, z: f32, wet: f32) {
+    if z > a.z[i] { a.z[i] = z; a.wet[i] = wet }
+}
+
+/// A round drop at `cx`, `cy`.
+fn Wall.drop(mut a: Wall, cx: f32, cy: f32, r: f32, wet: f32) {
+    if r <= 0.05 { return }
+    let (x0, x1) = span(cx - r, cx + r, a.ux, a.w)
+    let (y0, y1) = span(cy - r, cy + r, a.uy, a.h)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = (x.to_f32() + 0.5) * a.ux - cx
+            let dy = (y.to_f32() + 0.5) * a.uy - cy
+            let t = (dx * dx + dy * dy) / (r * r)
+            if t < 1.0 { a.raise(y * a.w + x, r * std.f32.sqrt(1.0 - t), wet) }
+        }
+    }
+}
+
+/// A run of blood going down from `cx`, `cy`, thin in the middle and heavy at the tip.
+fn Wall.drip(mut a: Wall, cx: f32, cy: f32, len: f32, r: f32, wet: f32) {
+    if len <= 0.1 { return }
+    let (x0, x1) = span(cx - r * 1.6, cx + r * 1.6, a.ux, a.w)
+    let (y0, y1) = span(cy, cy + len, a.uy, a.h)
+    for y in y0..y1 {
+        let py = (y.to_f32() + 0.5) * a.uy
+        let k = (py - cy) / len
+        if k < 0.0 || k > 1.0 { continue }
+        let half = r * (1.0 - 0.45 * std.f32.sin(k * 3.1415927))
+        for x in x0..x1 {
+            let dx = ((x.to_f32() + 0.5) * a.ux - cx) / half
+            let t = dx * dx
+            if t < 1.0 { a.raise(y * a.w + x, half * std.f32.sqrt(1.0 - t), wet) }
+        }
+    }
+    a.drop(cx, cy + len, r * 1.35, wet)
+}
+
+/// A tapered arm of a splat: a segment that is `r0` thick at its root and `r1` at its tip.
+@derive(Copy)
+struct Arm { x: f32, y: f32, dx: f32, dy: f32, len2: f32, r0: f32, r1: f32 }
+
+/// Joins two distances with a soft neck, the way two wet shapes run together.
+@inline
+fn soft_min(a: f32, b: f32, k: f32) -> f32 {
+    let h = k - std.f32.abs(a - b)
+    let m = if a < b { a } else { b }
+    if h > 0.0 { m - h * h * 0.25 / k } else { m }
+}
+
+/// One impact: a pool, arms thrown out of it, drops past the arms and drips, all decided by
+/// `seed`. `grow` goes from 0 (nothing yet) to 1 (settled).
+pub fn Wall.splat(mut a: Wall, seed: u64, cx: f32, cy: f32, r: f32, wet: f32, grow: f32) {
+    let s = seed
+    let p2 = roll(mut s) * TAU
+    let p3 = roll(mut s) * TAU
+    let p5 = roll(mut s) * TAU
+    let burst = 1.0 - (1.0 - grow) * (1.0 - grow)
+    let pool = r * (0.30 + 0.70 * burst)
+    let arms = Vec.new<Arm>()
+    let count = 11u64 + (roll(mut s) * 7.0).to_u64()
+    let reach = pool * 1.25
+    for i in 0..count {
+        let at = (i.to_f32() + roll(mut s) * 0.85) / count.to_f32() * TAU
+        let luck = roll(mut s)
+        let len = (0.02 + luck * luck * luck * luck * 1.05) * burst
+        let ux = std.f32.cos(at)
+        let uy = std.f32.sin(at)
+        let root = 0.62 * pool
+        let tip = pool * (1.0 + len)
+        let thick = pool * (0.10 + roll(mut s) * 0.10)
+        let end = pool * (0.045 + roll(mut s) * 0.075)
+        let dx = ux * (tip - root)
+        let dy = uy * (tip - root)
+        arms.push(Arm { x: cx + ux * root, y: cy + uy * root, dx, dy, len2: dx * dx + dy * dy, r0: thick, r1: end })
+        if tip + end > reach { reach = tip + end }
+        // Drops thrown past the tip, smaller the further they fly.
+        let drops = (roll(mut s) * 3.3).to_u64()
+        for j in 0..drops {
+            let far = pool * (1.0 + len) + r * (0.16 + (j.to_f32() + roll(mut s)) * 0.30) * burst
+            let off = at + (roll(mut s) - 0.5) * 0.20
+            let size = (0.05 + roll(mut s) * roll(mut s) * 0.13) / (1.0 + j.to_f32() * 0.5)
+            a.drop(cx + std.f32.cos(off) * far, cy + std.f32.sin(off) * far, r * size, wet)
+        }
+    }
+    let neck = pool * 0.17
+    let rim = pool * 0.40
+    let (x0, x1) = span(cx - reach, cx + reach, a.ux, a.w)
+    let (y0, y1) = span(cy - reach, cy + reach, a.uy, a.h)
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = (x.to_f32() + 0.5) * a.ux
+            let py = (y.to_f32() + 0.5) * a.uy
+            let dx = px - cx
+            let dy = py - cy
+            let far = std.f32.sqrt(dx * dx + dy * dy)
+            if far > reach { continue }
+            let th = std.f32.atan2(dy, dx)
+            let wobble = 0.90 + 0.07 * std.f32.sin(2.0 * th + p2) + 0.055 * std.f32.sin(3.0 * th + p3) + 0.035 * std.f32.sin(5.0 * th + p5)
+            let dist = far - pool * wobble
+            for m in arms {
+                let qx = px - m.x
+                let qy = py - m.y
+                let t = (qx * m.dx + qy * m.dy) / m.len2
+                t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+                let ex = qx - m.dx * t
+                let ey = qy - m.dy * t
+                let k = 1.0 - t
+                dist = soft_min(dist, std.f32.sqrt(ex * ex + ey * ey) - (m.r1 + (m.r0 - m.r1) * k * k), neck)
+            }
+            if dist >= 0.0 { continue }
+            // A flat pool with a rounded rim, as surface tension leaves it.
+            let t = 1.0 + dist / rim
+            let z = if t <= 0.0 { rim } else { rim * std.f32.sqrt(1.0 - t * t) }
+            a.raise(y * a.w + x, z, wet)
+        }
+    }
+    let runs = 1u64 + (roll(mut s) * 3.4).to_u64()
+    for _ in 0..runs {
+        let x = (roll(mut s) - 0.5) * 1.15
+        let len = r * (0.7 + roll(mut s) * 1.7) * grow * grow
+        let thick = r * (0.065 + roll(mut s) * 0.05)
+        let top = cy + r * 0.62 * std.f32.sqrt(1.0 - x * x)
+        a.drip(cx + x * r, top, len, thick, wet)
+    }
+}
+
+/// Lights the heights from the top left and picks an ink for every pixel.
+pub fn Wall.develop(mut a: Wall) {
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let i = y * a.w + x
+            let z = a.z[i]
+            if z <= 0.0 { a.ink[i] = 0; continue }
+            let l = if x > 0 { a.z[i - 1] } else { z }
+            let r = if x + 1 < a.w { a.z[i + 1] } else { z }
+            let u = if y > 0 { a.z[i - a.w] } else { z }
+            let d = if y + 1 < a.h { a.z[i + a.w] } else { z }
+            let nx = (l - r) / (2.0 * a.ux)
+            let ny = (u - d) / (2.0 * a.uy)
+            let len = std.f32.sqrt(nx * nx + ny * ny + 1.0)
+            let wet = a.wet[i]
+            let diffuse = (nx * -0.50 + ny * -0.60 + 0.62) / len
+            if diffuse < 0.0 { diffuse = 0.0 }
+            let shine = (nx * -0.28 + ny * -0.34 + 0.90) / len
+            let glint = if shine > 0.0 { std.f32.pow(shine, 42.0) } else { 0.0 }
+            let edge = 1.0 / len
+            // 4.0 is full blood red: wet blood goes past it, dry blood stays under it.
+            let light = 0.7 + diffuse * (2.0 + 2.9 * wet) + edge * 0.5 + glint * 2.4 * wet * wet
+            if light > 6.99 { light = 6.99 }
+            let base = std.f32.floor(light)
+            let up = light - base > BAYER[(y % 4) * 4 + x % 4]
+            a.ink[i] = (base.to_u64() + if up { 1u64 } else { 0u64 }).to_u8()
+        }
+    }
+}
+
+/// How a stain's radius follows its file: every edit counts, big edits count a little more.
+pub fn stain_radius(t: Stain) -> f32 {
+    let r = 2.6 + 2.3 * std.f32.sqrt(t.edits.to_f32()) + 0.16 * std.f32.sqrt((t.added + t.removed).to_f32())
+    std.f32.min(r, 24.0)
+}
+
+/// The scale that keeps a long session from flooding the wall.
+pub fn crowd_scale(c: Case, wall_w: f32) -> f32 {
+    let area = 0.0f32
+    for t in c.stains { if t.edits > 0 { let r = stain_radius(t); area += r * r * 3.1415927 } }
+    let room = wall_w * 100.0 * 0.20
+    let k = if area > room { std.f32.sqrt(room / area) } else { 1.0 }
+    // A narrow wall gets smaller stains too.
+    std.f32.min(k, std.f32.max(wall_w / 150.0, 0.35))
+}
+
+/// 1 for the file edited last, falling as the session moves on to other files.
+pub fn wetness(c: Case, t: Stain) -> f32 {
+    let ago = (c.edits - t.last_edit).to_f32()
+    std.f32.exp(-ago / 14.0)
+}
+
+/// Where a stain of radius `r` sits, kept clear of the wall's edges.
+pub fn place(t: Stain, r: f32, wall_w: f32) -> (f32, f32) {
+    let m = std.f32.min(r * 1.25, wall_w * 0.5)
+    let x = std.f32.max(m, std.f32.min(t.x * wall_w, wall_w - m))
+    let n = std.f32.min(r * 1.25, 50.0)
+    (x, std.f32.max(n, std.f32.min(t.y * 100.0, 100.0 - n)))
+}
+
+/// Blood running from the ceiling: the tests are failing.
+fn Wall.curtain(mut a: Wall, seed: u64) {
+    let s = seed
+    let x = 0.0f32
+    while x < a.width() {
+        let long = roll(mut s)
+        let r = 0.9 + roll(mut s) * 1.1
+        a.drip(x, -4.0, 6.0 + long * long * 17.0, r, 0.9)
+        x += 1.6 + roll(mut s) * 5.0
+    }
+}
+
+/// Draws the whole case. `grow` returns each stain's growth, by its number.
+pub fn Wall.draw(mut a: Wall, c: Case, grow: (u64) -> f32) {
+    a.wipe()
+    if c.red { a.curtain(c.tests_failed + 7) }
+    let k = crowd_scale(c, a.width())
+    for i in 0..c.stains.len() {
+        let t = c.stains[i]
+        if t.edits == 0 { continue }
+        let r = stain_radius(t) * k
+        let (x, y) = place(t, r, a.width())
+        a.splat(t.seed, x, y, r, wetness(c, t), grow(i))
+    }
+    a.develop()
+}

@@ -1,0 +1,405 @@
+/// The case file: everything Splatter knows about one session, built one transcript line at a time.
+namespace splatter
+
+/// One edited file. `x` and `y` are where its stain sits on the wall, from 0 to 1.
+pub struct Stain {
+    key: str,
+    name: str,
+    edits: u64,
+    added: u64,
+    removed: u64,
+    errors: u64,
+    seed: u64,
+    x: f32,
+    y: f32,
+    last_ms: i64,
+    /// The value of `Case.edits` at this file's last edit: the wall uses it to tell wet from dry.
+    last_edit: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Prompt, Edit, Tool, Error, TestPass, TestFail, Commit }
+
+pub struct Entry { ms: i64, kind: Kind, text: str }
+
+@derive(Copy)
+struct Usage { input: u64, output: u64, read: u64, write: u64 }
+
+/// What a tool call was for, kept until its result arrives.
+struct Call { kind: Kind, stain: u64, done: bool, writes: Vec<ShellWrite> = Vec.new<ShellWrite>() }
+
+pub const NO_STAIN: u64 = 0xffff_ffff
+
+pub struct Case {
+    session: str = "",
+    model: str = "",
+    /// The folder the session started in, and the one it is in now.
+    cwd: str = "",
+    here: str = "",
+    branch: str = "",
+    start_ms: i64 = 0,
+    last_ms: i64 = 0,
+    stains: Vec<Stain> = Vec.new<Stain>(),
+    by_key: Map<str, u64> = Map.new<str, u64>(),
+    edits: u64 = 0,
+    added: u64 = 0,
+    removed: u64 = 0,
+    tools: u64 = 0,
+    prompts: u64 = 0,
+    errors: u64 = 0,
+    tests: u64 = 0,
+    tests_failed: u64 = 0,
+    red: bool = false,
+    commits: u64 = 0,
+    tok_in: u64 = 0,
+    tok_out: u64 = 0,
+    tok_read: u64 = 0,
+    tok_write: u64 = 0,
+    lines: u64 = 0,
+    bad_lines: u64 = 0,
+    log: Vec<Entry> = Vec.new<Entry>(),
+    beats: Vec<i64> = Vec.new<i64>(),
+    usage: Map<str, Usage> = Map.new<str, Usage>(),
+    calls: Map<str, Call> = Map.new<str, Call>(),
+}
+
+/// A fast, stable hash (FNV-1a): the same path always bleeds the same way.
+@overflow(wrap)
+pub fn hash_of(s: str) -> u64 {
+    let b: [u8] = s
+    let h = 0xcbf2_9ce4_8422_2325u64
+    for x in b { h = (h ^ x.to_u64()) * 0x0000_0100_0000_01b3u64 }
+    h = h ^ (h >> 32)
+    h = h * 0xd6e8_feb8_6659_fd93u64
+    h ^ (h >> 32)
+}
+
+/// The next number from `s`, from 0 up to 1.
+@overflow(wrap)
+pub fn roll(mut s: u64) -> f32 {
+    s = s + 0x9e37_79b9_7f4a_7c15u64
+    let z = (s ^ (s >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z = z ^ (z >> 31)
+    (z >> 40).to_f32() / 16777216.0
+}
+
+/// `path` with forward slashes, so a Windows path and a Unix one compare alike.
+fn slashed(path: str) -> str { path.replace("\\", "/") }
+
+/// `path` as shown to people: relative to the project folder when it is inside it.
+pub fn short_path(path: str, cwd: str) -> str {
+    let p = slashed(path)
+    let base = slashed(cwd)
+    if base.len() > 1 && p.len() > base.len() + 1 && p.starts_with(base) && p.byte(base.len()) == 47 {
+        return p[base.len() + 1..p.len()].clone()
+    }
+    p
+}
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != 47 { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+/// Picks the emptiest of a few spots, so stains spread over the wall instead of piling up.
+fn find_spot(c: Case, seed: u64) -> (f32, f32) {
+    let s = seed
+    let best_x = 0.5f32
+    let best_y = 0.4f32
+    let best = -1.0f32
+    for _ in 0..28 {
+        let x = 0.08 + roll(mut s) * 0.84
+        let y = 0.10 + roll(mut s) * 0.66
+        let near = 9.0f32
+        for t in c.stains {
+            let dx = (x - t.x) * 1.7
+            let dy = y - t.y
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d < near { near = d }
+        }
+        // The first stain belongs near the middle.
+        if c.stains.is_empty() {
+            let dx = x - 0.45
+            let dy = y - 0.36
+            near = 1.0 - (dx * dx + dy * dy)
+        }
+        if near > best { best = near; best_x = x; best_y = y }
+    }
+    (best_x, best_y)
+}
+
+fn Case.stain_for(mut c: Case, path: str) -> u64 {
+    let key = slashed(path)
+    if c.by_key.lookup(key) is .Some(i) { return i }
+    let seed = hash_of(short_path(path, c.cwd))
+    let (x, y) = find_spot(c, seed)
+    let i = c.stains.len()
+    let name = short_path(path, c.cwd)
+    c.stains.push(Stain { key: key.clone(), name, edits: 0, added: 0, removed: 0, errors: 0, seed, x, y, last_ms: 0, last_edit: 0 })
+    c.by_key.insert(move key, i)
+    i
+}
+
+fn Case.note(mut c: Case, ms: i64, kind: Kind, move text: str) {
+    if c.log.len() >= 400 {
+        let keep = Vec.new<Entry>()
+        for e in c.log.view_of()[200..c.log.len()] { keep.push(Entry { ms: e.ms, kind: e.kind, text: e.text.clone() }) }
+        c.log = keep
+    }
+    c.log.push(Entry { ms, kind, text })
+}
+
+/// Whether a shell command runs a test suite.
+pub fn is_test_command(cmd: str) -> bool {
+    for w in TEST_WORDS { if has_words(cmd, w) { return true } }
+    false
+}
+
+const TEST_WORDS: [str; 26] = [
+    "pytest", "cargo test", "cargo nextest", "npm test", "npm t", "npm run test", "pnpm test", "pnpm run test",
+    "yarn test", "bun test", "deno test", "vitest", "jest", "mocha", "go test", "blood test", "zig build test",
+    "rspec", "rails test", "phpunit", "dotnet test", "mvn test", "gradle test", "gradlew test", "ctest", "make test",
+]
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+}
+
+/// Whether `s` holds `w` as whole words: "jest" is in "npx jest src", not in "suggest".
+fn has_words(s: str, w: str) -> bool {
+    let from = 0u64
+    while from + w.len() <= s.len() {
+        let at = try { s.find_from(w, from)? } catch { std.NotFound { .. } => return false }
+        let end = at + w.len()
+        let left = at == 0 || !is_word_byte(s.byte(at - 1))
+        let right = end == s.len() || !is_word_byte(s.byte(end))
+        if left && right { return true }
+        from = at + 1
+    }
+    false
+}
+
+pub fn is_commit_command(cmd: str) -> bool {
+    has_words(cmd, "git commit") || (has_words(cmd, "git") && has_words(cmd, "commit") && cmd.contains(" -m "))
+}
+
+fn is_edit_tool(name: str) -> bool {
+    name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit"
+}
+
+/// The first line of `s`, cut to about `max` bytes.
+fn first_line(s: str, max: u64) -> str {
+    let t = s.trim()
+    let end = 0u64
+    while end < t.len() && t.byte(end) != 10 { end += 1 }
+    if end > max { end = t.floor_char_boundary(max) }
+    t[0..end].clone()
+}
+
+/// Reads one line of a Claude Code transcript. A line that isn't valid JSON is counted and skipped.
+pub fn Case.feed(mut c: Case, line: [u8]) {
+    if line.len() < 2 { return }
+    c.lines += 1
+    try { feed_line(mut c, line)? } catch { std.json.Bad { .. } => { c.bad_lines += 1 } }
+}
+
+fn feed_line(mut c: Case, line: [u8]) fails { std.json.Bad } {
+    let j = std.json.Cursor.new(line)
+    let kind = j.str_or("type", "")?
+    if kind != "assistant" && kind != "user" { return }
+    let ms = try { std.time.parse_rfc3339(j.str_or("timestamp", "")?)?.ns / 1_000_000 } catch { std.Malformed { .. } => c.last_ms, std.json.Bad { .. } => c.last_ms }
+    if ms > 0 {
+        if c.start_ms == 0 || ms < c.start_ms { c.start_ms = ms }
+        if ms > c.last_ms { c.last_ms = ms }
+    }
+    if c.session.is_empty() { c.session = j.str_or("sessionId", "")? }
+    let here = j.str_or("cwd", "")?
+    if !here.is_empty() {
+        if c.cwd.is_empty() { c.cwd = here.clone() }
+        c.here = here
+    }
+    let branch = j.str_or("gitBranch", "")?
+    if !branch.is_empty() { c.branch = branch }
+    let m = match j.opt_field("message")? { .Some(m) => m, .None => return }
+    if kind == "assistant" { feed_assistant(mut c, m, ms)? } else { feed_user(mut c, j, m, ms)? }
+}
+
+fn feed_assistant(mut c: Case, m: std.json.Cursor, ms: i64) fails { std.json.Bad } {
+    let model = m.str_or("model", "")?
+    if !model.is_empty() && !model.starts_with("<") { c.model = model }
+    if m.opt_field("usage")? is .Some(u) {
+        let now = Usage {
+            input: u.u64_or("input_tokens", 0)?,
+            output: u.u64_or("output_tokens", 0)?,
+            read: u.u64_or("cache_read_input_tokens", 0)?,
+            write: u.u64_or("cache_creation_input_tokens", 0)?,
+        }
+        // One reply is written as several lines that repeat its usage: count each reply once.
+        let id = m.str_or("id", "")?
+        let old = c.usage.lookup(id) ?? Usage { input: 0, output: 0, read: 0, write: 0 }
+        c.tok_in = c.tok_in + now.input - std.num.min(old.input, c.tok_in)
+        c.tok_out = c.tok_out + now.output - std.num.min(old.output, c.tok_out)
+        c.tok_read = c.tok_read + now.read - std.num.min(old.read, c.tok_read)
+        c.tok_write = c.tok_write + now.write - std.num.min(old.write, c.tok_write)
+        c.usage.insert(move id, now)
+    }
+    let blocks = match m.opt_field("content")? { .Some(b) => b, .None => return }
+    if blocks.kind()? != std.json.Kind.Array { return }
+    while blocks.next_elem()? is .Some(b) {
+        if b.str_or("type", "")? != "tool_use" { continue }
+        let id = b.str_or("id", "")?
+        if c.calls.contains(id) { continue }
+        let name = b.str_or("name", "")?
+        c.tools += 1
+        c.beats.push(ms)
+        let call = Call { kind: .Tool, stain: NO_STAIN, done: false }
+        if b.opt_field("input")? is .Some(input) {
+            if is_edit_tool(name) {
+                let path = input.str_or("file_path", "")?
+                if path.is_empty() { path = input.str_or("notebook_path", "")? }
+                if !path.is_empty() {
+                    let i = c.stain_for(path)
+                    call = Call { kind: .Edit, stain: i, done: false }
+                }
+            } else if name == "Bash" || name == "PowerShell" {
+                let cmd = input.str_or("command", "")?
+                if is_test_command(cmd) { call.kind = .TestPass } else if is_commit_command(cmd) { call.kind = .Commit }
+                call.writes = shell_writes(cmd, c.here)
+                if call.kind == Kind.Tool { c.note(ms, .Tool, first_line(cmd, 80)) }
+            } else {
+                c.note(ms, .Tool, name.clone())
+            }
+        }
+        c.calls.insert(move id, call)
+    }
+}
+
+fn feed_user(mut c: Case, j: std.json.Cursor, m: std.json.Cursor, ms: i64) fails { std.json.Bad } {
+    let content = match m.opt_field("content")? { .Some(b) => b, .None => return }
+    let meta = j.bool_or("isMeta", false)? || j.bool_or("isSidechain", false)?
+    if content.kind()? == std.json.Kind.Str {
+        if !meta { c.prompt(ms, content.as_str()?) }
+        return
+    }
+    if content.kind()? != std.json.Kind.Array { return }
+    while content.next_elem()? is .Some(b) {
+        let t = b.str_or("type", "")?
+        if t == "text" && !meta { c.prompt(ms, b.str_or("text", "")?) }
+        if t != "tool_result" { continue }
+        let id = b.str_or("tool_use_id", "")?
+        let call = match c.calls.lookup(id) { .Some(x) => x, .None => continue }
+        if call.done { continue }
+        c.calls.insert(move id, Call { done: true, kind: call.kind, stain: call.stain })
+        let failed = b.bool_or("is_error", false)?
+        c.finish(ms, call, failed)
+        if !failed { for w in call.writes { c.cut(ms, c.stain_for(w.path), w.lines) } }
+        if call.kind == Kind.Edit && !failed && j.opt_field("toolUseResult")? is .Some(r) {
+            if r.kind()? == std.json.Kind.Object { count_patch(mut c, call.stain, r)? }
+        }
+    }
+}
+
+fn Case.prompt(mut c: Case, ms: i64, text: str) {
+    // Harness messages arrive as user text wrapped in a tag.
+    let t = text.trim()
+    if t.is_empty() || t.starts_with("<") || t.starts_with("[Request interrupted") { return }
+    c.prompts += 1
+    c.note(ms, .Prompt, first_line(t, 80))
+}
+
+/// One more edit of a file.
+fn Case.cut(mut c: Case, ms: i64, stain: u64, added: u64) {
+    c.edits += 1
+    c.added += added
+    c.stains[stain].edits += 1
+    c.stains[stain].added += added
+    c.stains[stain].last_ms = ms
+    c.stains[stain].last_edit = c.edits
+    c.note(ms, .Edit, leaf(c.stains[stain].name))
+}
+
+fn Case.finish(mut c: Case, ms: i64, call: Call, failed: bool) {
+    if failed { c.errors += 1 }
+    match call.kind {
+        .Edit => {
+            let name = c.stains[call.stain].name.clone()
+            if failed {
+                c.stains[call.stain].errors += 1
+                c.note(ms, .Error, "missed ${leaf(name)}")
+            } else {
+                c.cut(ms, call.stain, 0)
+            }
+        }
+        .TestPass => {
+            c.tests += 1
+            c.red = failed
+            if failed { c.tests_failed += 1 }
+            c.note(ms, if failed { Kind.TestFail } else { Kind.TestPass }, if failed { "tests are bleeding" } else { "tests clean" })
+        }
+        .Commit => if !failed {
+            c.commits += 1
+            c.note(ms, .Commit, "slide #${c.commits} collected")
+        }
+        _ => if failed { c.note(ms, .Error, "a tool call failed") }
+    }
+}
+
+/// Adds up the `+` and `-` lines of an edit. A new file has no patch, only its content.
+fn count_patch(mut c: Case, stain: u64, r: std.json.Cursor) fails { std.json.Bad } {
+    let plus = 0u64
+    let minus = 0u64
+    if r.opt_field("structuredPatch")? is .Some(patch) && patch.kind()? == std.json.Kind.Array {
+        let hunks = patch
+        while hunks.next_elem()? is .Some(h) {
+            if h.opt_field("lines")? is .Some(ls) {
+                let rows = ls
+                while rows.next_elem()? is .Some(l) {
+                    let raw = l.as_str_raw()?
+                    if raw.len() > 0 && raw[0] == 43 { plus += 1 }
+                    if raw.len() > 0 && raw[0] == 45 { minus += 1 }
+                }
+            }
+        }
+    }
+    if plus + minus == 0 && r.str_or("type", "")? == "create" {
+        plus = r.str_or("content", "")?.lines().len()
+    }
+    c.stains[stain].added += plus
+    c.stains[stain].removed += minus
+    c.added += plus
+    c.removed += minus
+}
+
+/// Stain numbers, most edited first.
+pub fn Case.ranked(c: Case) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    for i in 0..c.stains.len() { if c.stains[i].edits > 0 { order.push(i) } }
+    // Insertion sort: a session touches tens of files, and the order is nearly right already.
+    for i in 1..std.num.max(order.len(), 1) {
+        let at = i
+        while at > 0 && before(c, order[at], order[at - 1]) {
+            let t = order[at]
+            order[at] = order[at - 1]
+            order[at - 1] = t
+            at -= 1
+        }
+    }
+    order
+}
+
+fn before(c: Case, a: u64, b: u64) -> bool {
+    let p = c.stains[a]
+    let q = c.stains[b]
+    if p.edits != q.edits { p.edits > q.edits } else { p.added + p.removed > q.added + q.removed }
+}
+
+/// Tool calls in the `span_ms` up to `now_ms`.
+pub fn Case.beats_since(c: Case, now_ms: i64, span_ms: i64) -> u64 {
+    let n = 0u64
+    let i = c.beats.len()
+    while i > 0 && c.beats[i - 1] > now_ms - span_ms { n += 1; i -= 1 }
+    n
+}

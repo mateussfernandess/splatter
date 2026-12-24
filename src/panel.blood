@@ -1,0 +1,312 @@
+/// The screen: the wall on the left, the case notes on the right.
+namespace splatter
+
+const RED: u32 = 0xdc1f3a
+const BLACK: u32 = 0x0a0a0a
+const WHITE: u32 = 0xf2f2f2
+const GRAY: u32 = 0x8a8a8a
+const DIM: u32 = 0x5c5c5c
+const FAINT: u32 = 0x242424
+
+/// What the screen shows besides the case itself.
+pub struct Look {
+    now_ms: i64,
+    live: bool,
+    selected: Option<u64> = .None,
+    grow: Vec<f32> = Vec.new<f32>(),
+    note: str = "",
+}
+
+fn rgb(c: u32) -> terminal.Color {
+    terminal.Color.Rgb { r: (c >> 16).to_u8(), g: ((c >> 8) & 255).to_u8(), b: (c & 255).to_u8() }
+}
+fn ink(fg: u32, bg: u32 = BLACK) -> terminal.Style { terminal.Style { fg: rgb(fg), bg: rgb(bg), attr: terminal.ATTR_NONE } }
+fn bold(fg: u32, bg: u32 = BLACK) -> terminal.Style { terminal.Style { fg: rgb(fg), bg: rgb(bg), attr: terminal.ATTR_BOLD } }
+
+/// Writes `s` and returns how many columns it took.
+fn say(mut g: terminal.Grid, col: u64, row: u64, s: str, st: terminal.Style) -> u64 {
+    let end = terminal.put_str(mut g, col, row, s, st)
+    if end > col { end - col } else { 0 }
+}
+
+const QUADS: [str; 16] = [" ", "▘", "▝", "▀", "▖", "▌", "▞", "▛", "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█"]
+
+/// Copies the wall to the grid, four pixels a cell. A cell holds two inks: its darkest and brightest.
+fn hang(mut g: terminal.Grid, a: Wall, col: u64, row: u64) {
+    for y in 0..a.h / 2 {
+        for x in 0..a.w / 2 {
+            let i = y * 2 * a.w + x * 2
+            let q: [u8; 4] = [a.ink[i], a.ink[i + 1], a.ink[i + a.w], a.ink[i + a.w + 1]]
+            let lo = q[0]
+            let hi = q[0]
+            for v in q { if v < lo { lo = v }; if v > hi { hi = v } }
+            let mask = 0u64
+            if hi > lo {
+                for k in 0..4 { if (q[k] - lo).to_u64() * 2 > (hi - lo).to_u64() { mask |= 1u64 << k } }
+                if mask == 0 { mask = 15 }
+            }
+            let _ = say(mut g, col + x, row + y, QUADS[mask], ink(INKS[hi.to_u64()], INKS[lo.to_u64()]))
+        }
+    }
+}
+
+/// A red box with black capitals, the way Blood labels things. Returns the column after it.
+fn label(mut g: terminal.Grid, col: u64, row: u64, s: str, bg: u32 = RED) -> u64 {
+    let n = say(mut g, col, row, "▐", ink(bg))
+    let m = say(mut g, col + n, row, s, bold(BLACK, bg))
+    let _ = say(mut g, col + n + m, row, "▌", ink(bg))
+    col + n + m + 1
+}
+
+fn put_right(mut g: terminal.Grid, end: u64, row: u64, s: str, st: terminal.Style) {
+    let w = std.text.str_width(s)
+    if w <= end { let _ = say(mut g, end - w, row, s, st) }
+}
+
+/// 950, 1.2k, 34.5M.
+pub fn human(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (unit, mark) = if n < 1_000_000 { (1000u64, "k") } else if n < 1_000_000_000 { (1_000_000u64, "M") } else { (1_000_000_000u64, "B") }
+    let whole = n / unit
+    if whole >= 100 { "$whole$mark" } else { "$whole.${n % unit * 10 / unit}$mark" }
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 07:12, or 1:07:12 once it takes an hour.
+pub fn clock(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${two(s / 60)}:${two(s % 60)}" }
+}
+
+fn ago(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    if s < 90 { "${s}s" } else if s < 5400 { "${s / 60}m" } else if s < 172800 { "${s / 3600}h" } else { "${s / 86400}d" }
+}
+
+/// The heart monitor: one dot is one second, and every tool call is a beat.
+fn vitals(mut g: terminal.Grid, c: Case, now_ms: i64, col: u64, row: u64, cols: u64, rows: u64) {
+    let w = cols * 2
+    let h = rows * 4
+    let base = (h * 2 / 3).to_i64()
+    let wave = Vec.with_capacity<i64>(w)
+    for _ in 0..w { wave.push(0) }
+    let now_s = now_ms / 1000
+    let i = c.beats.len()
+    while i > 0 {
+        i -= 1
+        let age = now_s - c.beats[i] / 1000
+        if age >= w.to_i64() + 4 { break }
+        let at = w.to_i64() - 1 - age
+        for (off, up) in BEAT {
+            let x = at + off
+            if x >= 0 && x < w.to_i64() && std.i64.abs(up) > std.i64.abs(wave[x.to_u64()]) { wave[x.to_u64()] = up }
+        }
+    }
+    let dots = Vec.with_capacity<u8>(cols * rows)
+    for _ in 0..cols * rows { dots.push(0) }
+    let prev = base
+    for x in 0..w {
+        let y = std.num.clamp(base - wave[x] * h.to_i64() / 12, 0, h.to_i64() - 1)
+        let from = std.num.min(prev, y)
+        let to = std.num.max(prev, y)
+        for yy in from..=to {
+            let v = yy.to_u64()
+            dots[v / 4 * cols + x / 2] |= (1u64 << (v % 4 * 2 + x % 2)).to_u8()
+        }
+        prev = y
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let m = dots[y * cols + x]
+            if m == 0 { continue }
+            let shade = if x + 6 >= cols { WHITE } else if x * 3 > cols { RED } else { 0x8f1426 }
+            terminal.put_char(mut g, col + x, row + y, std.text.Char(terminal.braille_char(m)), ink(shade))
+        }
+    }
+}
+
+const BEAT: [(i64, i64); 6] = [(-3, 1), (-1, -1), (0, 8), (1, -4), (3, 2), (4, 1)]
+
+fn rule(mut g: terminal.Grid, col: u64, row: u64, n: u64) { for i in 0..n { let _ = say(mut g, col + i, row, "─", ink(FAINT)) } }
+
+/// Draws `c` over the whole grid.
+pub fn draw_screen(mut g: terminal.Grid, c: Case, v: Look, cols: u64, rows: u64) {
+    terminal.fill_rect(mut g, ui.tokens.Area { x: 0, y: 0, w: cols.to_u16(), h: rows.to_u16() }, std.text.Char(32), ink(WHITE))
+    if cols < 30 || rows < 8 { let _ = say(mut g, 0, 0, "splatter needs more room", ink(WHITE)); return }
+    let side = if cols >= 92 { 38u64 } else { 0u64 }
+    let wall_cols = cols - side
+    let wall_rows = rows - 3
+    let order = c.ranked()
+
+    let a = Wall.new(wall_cols * 2, wall_rows * 2, 0.5)
+    a.draw(c) { i => if i < v.grow.len() { v.grow[i] } else { 1.0 } }
+    hang(mut g, a, 0, 2)
+    tags(mut g, a, c, order, v)
+
+    // Header.
+    let x = label(mut g, 1, 0, "SPLATTER") + 1
+    let place = if c.cwd.is_empty() { "no session" } else { leaf(c.cwd.replace("\\", "/")) }
+    x += put_clean(mut g, x, 0, 28, place, bold(WHITE))
+    if !c.branch.is_empty() && c.branch != "HEAD" { x += say(mut g, x, 0, " on ", ink(DIM)); x += put_clean(mut g, x, 0, 24, c.branch, ink(GRAY)) }
+    if !c.model.is_empty() && cols >= 70 { x += say(mut g, x, 0, "  ", ink(DIM)); x += put_clean(mut g, x, 0, 26, c.model, ink(DIM)) }
+    let open_for = clock(c.last_ms - c.start_ms)
+    put_right(mut g, cols - 1, 0, if c.red { "" } else { "case open $open_for" }, ink(GRAY))
+    if c.red { let _ = label(mut g, cols - 22, 0, "TESTS ARE BLEEDING") }
+
+    if side > 0 { notes(mut g, c, order, v, cols - side + 1, 2, side - 2, rows - 3) }
+    ticker(mut g, c, v, cols, rows - 1)
+}
+
+/// Writes untrusted text: names and prompts come from the transcript.
+fn put_clean(mut g: terminal.Grid, col: u64, row: u64, max: u64, s: str, st: terminal.Style) -> u64 {
+    let clean = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut clean, s, false)
+    let end = terminal.put_str_fit(mut g, col, row, max, std.text.from_utf8_lossy(clean.view_of()), st, ui.tokens.Cut.Right)
+    if end > col { end - col } else { 0 }
+}
+
+/// Numbered evidence tags beside the stains. The number is the file's place in the list.
+fn tags(mut g: terminal.Grid, a: Wall, c: Case, order: Vec<u64>, v: Look) {
+    let k = crowd_scale(c, a.width())
+    let cells = a.w / 2
+    let n = std.num.min(order.len(), 24)
+    // Most edited last, so its tag ends up on top.
+    for back in 0..n {
+        let rank = n - 1 - back
+        let t = c.stains[order[rank]]
+        let r = stain_radius(t) * k
+        let (x, y) = place(t, r, a.width())
+        let col = ((x + r * 0.62) / a.ux / 2.0).to_u64()
+        let row = ((y + r * 0.42) / a.uy / 2.0).to_u64()
+        if row >= a.h / 2 { continue }
+        let on = v.selected == Option.Some(rank)
+        let st = if on { bold(BLACK, RED) } else { bold(BLACK, WHITE) }
+        let mark = " ${rank + 1} "
+        let name = if on || rank < 3 { " ${leaf(t.name)} " } else { "" }
+        let need = mark.len() + std.num.min(std.text.str_width(name), 30)
+        if need + 2 >= cells { continue }
+        // A tag that would run off the wall moves left until it fits.
+        if col + need >= cells { col = cells - need - 1 }
+        let at = col + say(mut g, col, 2 + row, mark, st)
+        if !name.is_empty() { let _ = put_clean(mut g, at, 2 + row, 30, name, if on { bold(WHITE, 0x560c18) } else { ink(WHITE, 0x1c1c1c) }) }
+    }
+}
+
+fn notes(mut g: terminal.Grid, c: Case, order: Vec<u64>, v: Look, col: u64, top: u64, w: u64, bottom: u64) {
+    let end = col + w
+    let row = top
+    // Vitals.
+    let bpm = c.beats_since(v.now_ms, 60_000)
+    let _ = label(mut g, col, row, "VITALS")
+    let idle = v.now_ms - c.last_ms
+    put_right(mut g, end, row, if bpm > 0 { "$bpm calls/min" } else { "flatline ${ago(idle)}" }, ink(if bpm > 0 { WHITE } else { GRAY }))
+    vitals(mut g, c, v.now_ms, col, row + 1, w, 3)
+    row += 5
+
+    // The rows below the list have a fixed height; the list takes what is left.
+    let fixed = 12u64
+    let _ = label(mut g, col, row, "EVIDENCE")
+    put_right(mut g, end, row, "${order.len()} files  +${human(c.added)} -${human(c.removed)}", ink(GRAY))
+    row += 1
+    let room = if bottom > row + fixed { bottom - row - fixed } else { 0u64 }
+    let shown = std.num.min(order.len(), room)
+    let first = match v.selected { .Some(s) => if s >= shown && shown > 0 { s + 1 - shown } else { 0u64 }, .None => 0u64 }
+    for i in 0..shown {
+        let rank = first + i
+        if rank >= order.len() { break }
+        let t = c.stains[order[rank]]
+        let on = v.selected == Option.Some(rank)
+        let bg = if on { 0x2b070d } else { BLACK }
+        if on { terminal.fill_rect(mut g, ui.tokens.Area { x: col.to_u16(), y: (row + i).to_u16(), w: w.to_u16(), h: 1 }, std.text.Char(32), ink(WHITE, bg)) }
+        put_right(mut g, col + 3, row + i, "${rank + 1}", ink(if on { RED } else { DIM }, bg))
+        // A drop shows how wet the file still is.
+        let wet = wetness(c, t)
+        let drop = if wet > 0.8 { INKS[5] } else if wet > 0.4 { RED } else if wet > 0.12 { INKS[3] } else { INKS[2] }
+        let _ = say(mut g, col + 4, row + i, "●", ink(drop, bg))
+        let _ = put_clean(mut g, col + 6, row + i, w - 20, leaf(t.name), if wet > 0.4 { bold(WHITE, bg) } else { ink(GRAY, bg) })
+        put_right(mut g, end - 8, row + i, "x${t.edits}", ink(WHITE, bg))
+        put_right(mut g, end, row + i, "+${human(t.added)}", ink(DIM, bg))
+    }
+    if order.is_empty() { let _ = say(mut g, col, row, "a clean wall. for now.", ink(DIM)) }
+    row = std.num.max(row + shown, bottom - std.num.min(fixed, bottom)) + 1
+
+    // Tokens.
+    let _ = label(mut g, col, row, "TOXICOLOGY")
+    put_right(mut g, end, row, "tokens", ink(DIM))
+    let _ = say(mut g, col, row + 1, "written", ink(GRAY))
+    let _ = say(mut g, col, row + 2, "read", ink(GRAY))
+    put_right(mut g, end, row + 1, human(c.tok_out), bold(WHITE))
+    let taken = c.tok_in + c.tok_write + c.tok_read
+    put_right(mut g, end, row + 2, human(taken), bold(WHITE))
+    if taken > 0 { let _ = say(mut g, col + 9, row + 2, "${c.tok_read * 100 / taken}% from cache", ink(DIM)) }
+    row += 4
+
+    // Errors and tests.
+    let _ = label(mut g, col, row, "AUTOPSY")
+    let _ = say(mut g, col, row + 1, "tool errors", ink(GRAY))
+    put_right(mut g, end, row + 1, "${c.errors}", bold(if c.errors > 0 { INKS[5] } else { WHITE }))
+    let _ = say(mut g, col, row + 2, "tests", ink(GRAY))
+    put_right(mut g, end, row + 2, if c.tests == 0 { "never ran" } else if c.red { "bleeding, ${c.tests_failed} of ${c.tests} runs" } else { "clean, ${c.tests - c.tests_failed} of ${c.tests} runs" }, bold(if c.red { INKS[5] } else { WHITE }))
+    row += 4
+
+    // One glass slide for every commit.
+    let _ = label(mut g, col, row, "SLIDES")
+    put_right(mut g, end, row, if c.commits == 1 { "1 commit" } else { "${c.commits} commits" }, ink(GRAY))
+    let fit = std.num.min(c.commits, w / 4)
+    for i in 0..fit {
+        let at = col + i * 4
+        let n = say(mut g, at, row + 1, "▕", ink(GRAY))
+        let _ = say(mut g, at + n, row + 1, "●", ink(if i + 1 == fit { INKS[5] } else { INKS[3] }, 0x242424))
+        let _ = say(mut g, at + n + 1, row + 1, "▏", ink(GRAY))
+    }
+    if fit == 0 { let _ = say(mut g, col, row + 1, "none collected", ink(DIM)) }
+}
+
+fn ticker(mut g: terminal.Grid, c: Case, v: Look, cols: u64, row: u64) {
+    let keys = if v.live { "↑↓ evidence  tab session  p poster  q quit" } else { "" }
+    let kw = std.text.str_width(keys)
+    let room = if cols > kw + 6 { cols - kw - 4 } else { cols - 2 }
+    if cols > kw + 40 { put_right(mut g, cols - 1, row, keys, ink(DIM)) } else { room = cols - 2 }
+    if !v.note.is_empty() { let _ = put_clean(mut g, 1, row, room, v.note, bold(WHITE)); return }
+    let n = c.log.len()
+    if n == 0 { return }
+    let e = c.log[n - 1]
+    let (word, tone) = match e.kind {
+        .Prompt => ("you", WHITE),
+        .Edit => ("cut", RED),
+        .Tool => ("ran", GRAY),
+        .Error => ("err", INKS[5]),
+        .TestPass => ("lab", WHITE),
+        .TestFail => ("lab", INKS[5]),
+        .Commit => ("box", WHITE),
+    }
+    let x = 1 + say(mut g, 1, row, word, bold(tone))
+    let _ = put_clean(mut g, x + 2, row, if room > 8 { room - 8 } else { 1 }, e.text, ink(GRAY))
+}
+
+/// One frame as text with colour codes, for pipes and screenshots.
+pub fn frame_text(c: Case, v: Look, cols: u64, rows: u64) -> str {
+    let g = terminal.new_grid(cols, rows)
+    draw_screen(mut g, c, v, cols, rows)
+    let out = ""
+    let last: Option<terminal.Style> = .None
+    for y in 0..rows {
+        for x in 0..cols {
+            if terminal.cell_width(g, x, y) == 0 { continue }
+            let st = terminal.cell_style(g, x, y)
+            if last != Option.Some(st) {
+                out.push("\x1b[0")
+                if st.attr.bits & terminal.ATTR_BOLD.bits != 0 { out.push(";1") }
+                if st.fg is .Rgb { r, g, b } { out.push(";38;2;$r;$g;$b") }
+                if st.bg is .Rgb { r, g, b } { out.push(";48;2;$r;$g;$b") }
+                out.push("m")
+                last = .Some(st)
+            }
+            out.push(terminal.cell_text(g, x, y))
+        }
+        out.push("\x1b[0m\n")
+        last = .None
+    }
+    out
+}

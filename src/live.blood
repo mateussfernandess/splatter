@@ -1,0 +1,153 @@
+/// The live screen: reads keys, follows the session and redraws only when something moves.
+namespace splatter
+
+const GROW_NS: u64 = 900_000_000
+const DEMO_STEP_NS: u64 = 700_000_000
+
+/// When each stain last took a hit, so it can splash again.
+struct Splash { edits: Vec<u64>, since: Vec<u64> }
+
+/// Notes new edits, and returns whether any stain is still moving.
+fn Splash.update(mut s: Splash, c: Case, now: u64, still: bool, mut grow: Vec<f32>) -> bool {
+    let moving = false
+    for i in 0..c.stains.len() {
+        if i >= s.edits.len() { s.edits.push(0); s.since.push(0) }
+        if i >= grow.len() { grow.push(1.0) }
+        let n = c.stains[i].edits
+        if n != s.edits[i] {
+            s.since[i] = if still { 0 } else { now }
+            s.edits[i] = n
+        }
+        let age = now - std.num.min(s.since[i], now)
+        if age >= GROW_NS { grow[i] = 1.0; continue }
+        moving = true
+        let t = age.to_f32() / GROW_NS.to_f32()
+        // A first hit starts from nothing; a later one splashes an existing stain.
+        let from = if n <= 1 { 0.0f32 } else { 0.55 }
+        let ease = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+        grow[i] = from + (1.0 - from) * ease
+    }
+    moving
+}
+
+pub enum Source { Files { list: Vec<Found> }, Demo { skip: u64 } }
+
+/// Runs until the user quits. Returns the exit status.
+pub fn live(move source: Source) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, std.sys.Stdio }
+{
+    let list = Vec.new<Found>()
+    let is_demo = false
+    let ahead = 0u64
+    match move source { .Files { list: found } => { list = found }, .Demo { skip } => { is_demo = true; ahead = skip } }
+    let at = 0u64
+    // The made-up session runs on its own faster clock, `DEMO_STEP_NS` a step.
+    let demo = Demo.new(DEMO_BASE)
+    let demo_from = DEMO_BASE
+    let demo_due = 0u64
+    let desk = if is_demo { Desk { path: "", tails: Vec.new<Tail>(), case: Case {} } } else { Desk.open(list[0].path) }
+
+    for _ in 0..ahead { for l in demo.next() { desk.case.feed(l) } }
+
+    let h = terminal.Host.open()
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        std.sys.Stdio.eprintln("splatter: the live wall needs a terminal. Try `splatter report` or `splatter frame`.")
+        return 2
+    }
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), ui.tokens.Theme.Dark, size.ws_col, size.ws_row)
+    let look = Look { now_ms: wall_ms(), live: true }
+    let splash = Splash { edits: Vec.new<u64>(), since: Vec.new<u64>() }
+    let _ = splash.update(desk.case, std.perf.now_ns(), true, mut look.grow)
+    let note_until = 0u64
+    let read_due = 0u64
+    let rev = 0u64
+    let buf = Vec.with_capacity<u8>(4096)
+    for _ in 0..4096 { buf.push(0) }
+    let quit = false
+    let key_hit = true
+    let last_sec = 0i64
+    while !quit {
+        let now = std.perf.now_ns()
+        if is_demo {
+            if now >= demo_due {
+                demo_due = now + DEMO_STEP_NS
+                demo_from = demo.ms
+                for l in demo.next() { desk.case.feed(l) }
+            }
+        } else if now >= read_due {
+            read_due = now + 400_000_000
+            let _ = desk.refresh()
+        }
+        let moving = splash.update(desk.case, now, false, mut look.grow)
+        if note_until != 0 && now > note_until { look.note = ""; note_until = 0; key_hit = true }
+        look.now_ms = if is_demo {
+            let part = DEMO_STEP_NS - std.num.min(demo_due - std.num.min(now, demo_due), DEMO_STEP_NS)
+            demo_from + (demo.ms - demo_from) * (part / 1_000_000).to_i64() / (DEMO_STEP_NS / 1_000_000).to_i64()
+        } else { wall_ms() }
+        let sec = look.now_ms / 1000
+        if moving || key_hit || sec != last_sec {
+            last_sec = sec
+            key_hit = false
+            rev += 1
+            let cols = u.grid.cols
+            let rows = u.grid.rows
+            draw_screen(mut u.grid, desk.case, look, cols, rows)
+        }
+        let bytes = u.present(rev)
+        if !h.show(mut u, bytes) { break }
+        let wait = if moving || is_demo { 45_000_000u64 } else { 200_000_000u64 }
+        let n = h.read(u.wait_deadline(std.perf.now_ns() + wait), mut buf)
+        if n < 0 { break }
+        u.keys_from_host(h)
+        let input: [u8] = buf.view_of()[0..n.to_u64()]
+        while true {
+            let ev = u.read_event(input)
+            match ev {
+                .None => break,
+                .Resize { .. } => { key_hit = true }
+                .Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    key_hit = true
+                    let files = desk.case.ranked().len()
+                    if code == 113 || code == terminal.KEY_ESCAPE || (code == 99 && mods & terminal.MOD_CTRL != 0) { quit = true }
+                    if code == terminal.KEY_DOWN || code == 106 {
+                        look.selected = match look.selected { .Some(s) => .Some(std.num.min(s + 1, std.num.max(files, 1) - 1)), .None => .Some(0) }
+                    }
+                    if code == terminal.KEY_UP || code == 107 {
+                        look.selected = match look.selected { .Some(s) => if s == 0 { .None } else { .Some(s - 1) }, .None => .None }
+                    }
+                    if code == terminal.KEY_TAB && list.len() > 1 {
+                        at = (at + 1) % list.len()
+                        desk = Desk.open(list[at].path)
+                        look.selected = .None
+                        look.grow = Vec.new<f32>()
+                        splash = Splash { edits: Vec.new<u64>(), since: Vec.new<u64>() }
+                        look.note = "session ${at + 1} of ${list.len()}"
+                        note_until = now + 2_500_000_000
+                    }
+                    if code == 112 {
+                        let out = "splatter-poster.png"
+                        look.note = if save_poster(desk.case, out) { "poster saved: $out" } else { "could not save $out here" }
+                        note_until = now + 4_000_000_000
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    terminal.Host.close(move h).to_u8()
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+pub fn save_poster(c: Case, path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, poster(c, 1600, 900)?)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false
+    }
+}

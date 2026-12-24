@@ -1,0 +1,116 @@
+/// The command line.
+namespace splatter
+
+const VERSION: str = "0.1.0"
+const HELP: str = r#"splatter: a live forensic wall for your Claude Code session
+
+usage:
+  splatter [SESSION.jsonl]          watch a session: the newest one of this folder,
+                                    or the newest of all if this folder has none
+  splatter demo                     watch a made-up session
+  splatter poster [OUT.png]         save the wall as a 1600x900 PNG
+  splatter report                   print the case as text
+  splatter frame [--size 140x42]    print one frame in colour and exit
+
+options:
+  --session FILE   use this transcript (with poster, report and frame)
+  --demo N         use N steps of the made-up session (with poster, report and frame);
+                   with demo, skip ahead N steps
+  -h, --help       show this help
+  -V, --version    show the version
+
+keys: up/down pick evidence, tab next session, p poster, q quit
+
+Splatter only reads transcripts, in ~/.claude/projects or $CLAUDE_CONFIG_DIR/projects.
+It never writes to them and never uses the network.
+"#
+
+struct Options {
+    verb: str = "live",
+    file: str = "",
+    demo: Option<u64> = .None,
+    out: str = "",
+    cols: u64 = 140,
+    rows: u64 = 42,
+}
+
+@derive(Show)
+pub struct BadUsage { why: str }
+
+pub fn parse_size(s: str) -> Option<(u64, u64)> {
+    let at = try { s.find("x")? } catch { std.NotFound { .. } => return .None }
+    let w = std.num.parse_u64(s[0..at]) ?? 0
+    let h = std.num.parse_u64(s[at + 1..s.len()]) ?? 0
+    if w < 30 || w > 500 || h < 8 || h > 200 { .None } else { .Some((w, h)) }
+}
+
+fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let i = 0u64
+    let named = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--session" || a == "--demo" || a == "--size" {
+            if i >= args.len() { fail BadUsage { why: "$a needs a value" } }
+            let v = args[i].clone()
+            i += 1
+            if a == "--session" { o.file = v }
+            else if a == "--demo" {
+                let n = std.num.parse_u64(v) ?? 0
+                if n == 0 || n > 100_000 { fail BadUsage { why: "--demo needs a number from 1 to 100000" } }
+                o.demo = .Some(n)
+            } else {
+                match parse_size(v) { .Some((w, h)) => { o.cols = w; o.rows = h }, .None => fail BadUsage { why: "--size needs COLSxROWS, from 30x8 to 500x200" } }
+            }
+        } else if a == "-h" || a == "--help" { o.verb = "help"; return o }
+        else if a == "-V" || a == "--version" { o.verb = "version"; return o }
+        else if a.starts_with("-") { fail BadUsage { why: "unknown option $a" } }
+        else if !named && (a == "demo" || a == "poster" || a == "report" || a == "frame") { o.verb = a; named = true }
+        else if o.verb == "poster" && o.out.is_empty() { o.out = a }
+        else if !named && o.file.is_empty() { o.file = a }
+        else { fail BadUsage { why: "unexpected argument $a" } }
+    }
+    o
+}
+
+fn sources(o: Options) -> Vec<Found> needs { std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if !o.file.is_empty() {
+        let there = try { std.sys.Fs.exists(o.file)? } catch { std.sys.IoError { .. } => false }
+        return if there { [Found { path: o.file.clone(), modified: 0 }] } else { Vec.new<Found>() }
+    }
+    let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => "" }
+    match projects_dir() { .Some(root) => find_sessions(root, cwd), .None => Vec.new<Found>() }
+}
+
+fn say_out(s: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        let o = try { parse_args(std.os.args())? } catch { BadUsage { why } => { std.sys.Stdio.eprintln("splatter: $why\nTry `splatter --help`."); return 2 } }
+        if o.verb == "help" { return say_out(HELP) }
+        if o.verb == "version" { return say_out("splatter $VERSION\n") }
+        if o.verb == "demo" { return live(Source.Demo { skip: o.demo ?? 0 }) }
+        let c = Case {}
+        if o.demo is .Some(n) {
+            let d = Demo.new(DEMO_BASE)
+            for _ in 0..n { for l in d.next() { c.feed(l) } }
+        } else {
+            let list = sources(o)
+            if list.is_empty() {
+                std.sys.Stdio.eprintln(if o.file.is_empty() { "splatter: no Claude Code session found. Try `splatter demo`." } else { "splatter: can't open ${o.file}" })
+                return 1
+            }
+            if o.verb == "live" { return live(Source.Files { list: move list }) }
+            let d = Desk.open(list[0].path)
+            c = std.mem.replace(mut d.case, Case {})
+        }
+        if o.verb == "live" { std.sys.Stdio.eprintln("splatter: use `splatter demo` to watch the made-up session"); return 2 }
+        if o.verb == "report" { return say_out(report(c)) }
+        if o.verb == "frame" { return say_out(frame_text(c, Look { now_ms: c.last_ms, live: false }, o.cols, o.rows)) }
+        let out = if o.out.is_empty() { "splatter-poster.png" } else { o.out.clone() }
+        if save_poster(c, out) { say_out("poster saved: $out\n") } else { std.sys.Stdio.eprintln("splatter: could not save $out"); 1 }
+    }
+}

@@ -1,0 +1,67 @@
+/// A made-up session, written as transcript lines, so Splatter can be tried with no session at hand.
+namespace splatter
+
+const DEMO_FILES: [str; 18] = [
+    "src/checkout/cart.ts", "src/checkout/payment.ts", "src/api/orders.ts", "src/app/layout.tsx", "src/lib/db.ts",
+    "tests/cart.test.ts", "src/checkout/coupon.ts", "README.md", "src/components/Button.tsx", "src/api/webhook.ts",
+    "package.json", "src/styles/theme.css", "src/lib/money.ts", "tests/payment.test.ts", "src/app/page.tsx",
+    "src/lib/session.ts", "migrations/004_orders.sql", "src/components/Total.tsx",
+]
+const DEMO_BASE: i64 = 1_798_100_000_000
+
+pub struct Demo { step: u64, seed: u64, ms: i64, tokens: u64 }
+
+pub fn Demo.new(start_ms: i64) -> Demo { Demo { step: 0, seed: 0xb10d, ms: start_ms, tokens: 9000 } }
+
+fn stamp(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+/// Edits land on a few favourite files far more often than on the rest.
+fn Demo.pick(mut d: Demo) -> u64 {
+    let r = roll(mut d.seed)
+    let reach = std.num.min(3 + d.step / 7, DEMO_FILES.len())
+    std.num.min((r * r * r * reach.to_f32()).to_u64(), reach - 1)
+}
+
+/// The next few lines of the session: a tool call and its result.
+pub fn Demo.next(mut d: Demo) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = d.step
+    d.step += 1
+    d.ms += 2500 + (roll(mut d.seed) * 22000.0).to_i64()
+    d.tokens += 200 + (roll(mut d.seed) * 900.0).to_u64()
+    let head = "\"timestamp\":\"${stamp(d.ms)}\",\"sessionId\":\"b100d5e5-demo\",\"cwd\":\"/home/dex/shop\",\"gitBranch\":\"tonight\""
+    if n % 23 == 0 {
+        out.push("{\"type\":\"user\",$head,\"message\":{\"role\":\"user\",\"content\":\"${DEMO_ASKS[(n / 23) % DEMO_ASKS.len()]}\"}}")
+    }
+    let r = roll(mut d.seed)
+    let failed = false
+    let extra = ""
+    let call = if n % 11 == 10 {
+        failed = n % 33 == 10 || n % 33 == 21
+        "\"name\":\"Bash\",\"input\":{\"command\":\"npm test\"}"
+    } else if n % 29 == 28 {
+        "\"name\":\"Bash\",\"input\":{\"command\":\"git commit -m 'checkout'\"}"
+    } else if r < 0.68 {
+        let file = DEMO_FILES[d.pick()]
+        failed = roll(mut d.seed) < 0.05
+        let plus = 1u64 + (roll(mut d.seed) * 14.0).to_u64()
+        let minus = (roll(mut d.seed) * 6.0).to_u64()
+        let lines = ""
+        for i in 0..plus + minus { lines.push(if i > 0 { "," } else { "" }); lines.push(if i < plus { "\"+a\"" } else { "\"-b\"" }) }
+        if !failed { extra = ",\"toolUseResult\":{\"structuredPatch\":[{\"lines\":[$lines]}]}" }
+        "\"name\":\"Edit\",\"input\":{\"file_path\":\"/home/dex/shop/$file\"}"
+    } else if r < 0.86 {
+        "\"name\":\"Read\",\"input\":{\"file_path\":\"/home/dex/shop/src/lib/db.ts\"}"
+    } else {
+        "\"name\":\"Bash\",\"input\":{\"command\":\"rg -n coupon src\"}"
+    }
+    let use_tokens = "\"usage\":{\"input_tokens\":${3 + n % 7},\"output_tokens\":${90 + n * 37 % 800},\"cache_read_input_tokens\":${d.tokens},\"cache_creation_input_tokens\":${300 + n * 53 % 1500}}"
+    out.push("{\"type\":\"assistant\",$head,\"message\":{\"id\":\"msg_$n\",\"model\":\"demo\",\"role\":\"assistant\",$use_tokens,\"content\":[{\"type\":\"tool_use\",\"id\":\"t$n\",$call}]}}")
+    out.push("{\"type\":\"user\",$head,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t$n\",\"is_error\":$failed,\"content\":\"ok\"}]}$extra}")
+    out
+}
+
+const DEMO_ASKS: [str; 5] = [
+    "add coupon codes to checkout", "the total is wrong when the cart has two coupons",
+    "make the payment form not ugly", "why is the webhook firing twice??", "ship it",
+]

@@ -1,0 +1,30 @@
+/// The poster: the wall as a PNG, made of square dots with a gap between them.
+namespace splatter
+
+const DOT: u64 = 5
+
+fn paint(mut px: Vec<u8>, w: u64, x: u64, y: u64, rgb: u32) {
+    let i = (y * w + x) * 4
+    px[i] = (rgb >> 16).to_u8()
+    px[i + 1] = ((rgb >> 8) & 255).to_u8()
+    px[i + 2] = (rgb & 255).to_u8()
+    px[i + 3] = 255
+}
+
+/// Renders the case `w` by `h` pixels.
+pub fn poster(c: Case, w: u64, h: u64) -> Vec<u8> fails { image.Error } {
+    let a = Wall.new(w / DOT, h / DOT, 1.0)
+    a.draw(c) { _ => 1.0 }
+    let px = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..w * h { px.push(10); px.push(10); px.push(10); px.push(255) }
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let ink = a.ink[y * a.w + x].to_u64()
+            if ink == 0 { continue }
+            // Brighter ink leaves a bigger dot.
+            let side = if ink >= 4 { DOT } else { DOT - 1 }
+            for dy in 0..side { for dx in 0..side { paint(mut px, w, x * DOT + dx, y * DOT + dy, INKS[ink]) } }
+        }
+    }
+    image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px })?
+}

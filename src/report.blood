@@ -1,0 +1,35 @@
+/// The written report: plain text that a person or an agent can read.
+namespace splatter
+
+const HOT_EDITS: u64 = 8
+
+pub fn report(c: Case) -> str {
+    let out = ""
+    let order = c.ranked()
+    out.push("# Splatter report\n\n")
+    out.push("session: ${if c.session.is_empty() { "unknown" } else { c.session.clone() }}\n")
+    out.push("project: ${if c.cwd.is_empty() { "unknown" } else { c.cwd.clone() }}\n")
+    out.push("open for: ${clock(c.last_ms - c.start_ms)}\n")
+    out.push("prompts: ${c.prompts}, tool calls: ${c.tools}, tool errors: ${c.errors}, commits: ${c.commits}\n")
+    let taken = c.tok_in + c.tok_write + c.tok_read
+    out.push("tokens: ${human(c.tok_out)} written, ${human(taken)} read")
+    if taken > 0 { out.push(" (${c.tok_read * 100 / taken}% from cache)") }
+    out.push("\n")
+    if c.tests == 0 { out.push("tests: no test run seen\n") } else {
+        out.push("tests: ${c.tests} runs, ${c.tests_failed} failed, last run ${if c.red { "FAILED" } else { "passed" }}\n")
+    }
+    out.push("\n## Evidence\n\n")
+    if order.is_empty() { out.push("no file edited\n"); return out }
+    for i in 0..std.num.min(order.len(), 25) {
+        let t = c.stains[order[i]]
+        let missed = if t.errors > 0 { ", ${t.errors} failed" } else { "" }
+        out.push("${i + 1}. ${t.name}: ${t.edits} edits, +${t.added} -${t.removed}$missed\n")
+    }
+    if order.len() > 25 { out.push("and ${order.len() - 25} more files\n") }
+    let hot = c.stains[order[0]]
+    if hot.edits >= HOT_EDITS && hot.edits * 10 >= c.edits * 3 {
+        out.push("\nmost of the blood is on ${hot.name}: ${hot.edits * 100 / c.edits}% of all edits.\n")
+    }
+    if c.bad_lines > 0 { out.push("\n${c.bad_lines} of ${c.lines} transcript lines could not be read.\n") }
+    out
+}

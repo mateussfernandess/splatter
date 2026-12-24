@@ -1,0 +1,7 @@
+{
+  "name": "splatter",
+  "owner": { "name": "mateussfernandess" },
+  "plugins": [
+    { "name": "splatter", "source": "./", "description": "A live forensic wall for your Claude Code session, written in Blood." }
+  ]
+}

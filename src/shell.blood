@@ -1,0 +1,147 @@
+/// Finds the files a shell command writes, so work done with `cat > file` or `sed -i` bleeds too.
+/// It reads the plain cases and skips whatever it isn't sure about.
+namespace splatter
+
+pub struct ShellWrite { path: str, lines: u64 }
+
+enum Word { Plain { text: str }, Into, Break }
+
+fn is_space(b: u8) -> bool { b == 32 || b == 9 || b == 13 }
+
+/// Splits one line into words, output redirections and command breaks. A word with `$`, a
+/// backquote or a glob is dropped to an empty one: only the shell knows what it means. `quote`
+/// is the quote mark still open from an earlier line, or 0.
+fn split_line(s: str, mut quote: u8) -> Vec<Word> {
+    let out = Vec.new<Word>()
+    let b: [u8] = s
+    let i = 0u64
+    if quote != 0 {
+        while i < b.len() && b[i] != quote { i += if quote == 34 && b[i] == 92 { 2u64 } else { 1 } }
+        if i >= b.len() { return out }
+        quote = 0
+        i += 1
+        // The rest of a word that began lines ago.
+        while i < b.len() && !is_space(b[i]) && b[i] != 59 && b[i] != 124 && b[i] != 38 && b[i] != 41 { i += 1 }
+        out.push(.Plain { text: "" })
+    }
+    while i < b.len() {
+        let c = b[i]
+        if is_space(c) { i += 1; continue }
+        if c == 35 { break }
+        if c == 62 {
+            i += 1
+            if i < b.len() && b[i] == 62 { i += 1 }
+            if i < b.len() && b[i] == 38 { out.push(.Break); i += 1 } else { out.push(.Into) }
+            continue
+        }
+        if c == 59 || c == 124 || c == 38 || c == 40 || c == 41 { out.push(.Break); i += 1; continue }
+        if c == 60 { i += 1; continue }
+        let word = std.bytes.Bytes.new()
+        let sure = true
+        while i < b.len() {
+            let d = b[i]
+            if is_space(d) || d == 59 || d == 124 || d == 38 || d == 62 || d == 60 || d == 40 || d == 41 { break }
+            if d == 39 || d == 34 {
+                i += 1
+                while i < b.len() && b[i] != d {
+                    if d == 34 && b[i] == 92 { sure = false; i += 1 }
+                    if d == 34 && i < b.len() && b[i] == 36 { sure = false }
+                    if i < b.len() { word.push_byte(b[i]) }
+                    i += 1
+                }
+                if i >= b.len() { quote = d; sure = false }
+                i += 1
+                continue
+            }
+            if d == 36 || d == 96 || d == 42 || d == 63 { sure = false }
+            word.push_byte(d)
+            i += 1
+        }
+        // `2>` sends errors, not a file's content.
+        if i < b.len() && b[i] == 62 && word.len() == 1 && word.view_of()[0] == 50 {
+            i += 1
+            while i < b.len() && !is_space(b[i]) && b[i] != 59 && b[i] != 124 { i += 1 }
+            continue
+        }
+        out.push(.Plain { text: if sure { std.text.from_utf8_lossy(word.view_of()) } else { "" } })
+    }
+    out
+}
+
+/// The end marker of a here-document opened on this line, if there is one.
+fn heredoc(s: str) -> Option<str> {
+    let at = try { s.find("<<")? } catch { std.NotFound { .. } => return .None }
+    let i = at + 2
+    if i < s.len() && s.byte(i) == 60 { return .None }
+    while i < s.len() && (s.byte(i) == 45 || s.byte(i) == 32 || s.byte(i) == 39 || s.byte(i) == 34 || s.byte(i) == 92) { i += 1 }
+    let from = i
+    while i < s.len() && is_word_byte(s.byte(i)) { i += 1 }
+    if i > from { .Some(s[from..i].clone()) } else { .None }
+}
+
+fn is_rooted(p: str) -> bool { p.starts_with("/") || p.starts_with("~") || p.starts_with("\\") || (p.len() > 2 && p.byte(1) == 58) }
+
+/// `path` as seen from `dir`, or "" when it isn't worth a stain: a device or a scratch file.
+fn settle(path: str, dir: str) -> str {
+    if path.is_empty() || path.starts_with("/dev/") || path.starts_with("-") || path.starts_with("~") { return "" }
+    let p = if is_rooted(path) { path.clone() } else if dir.is_empty() { return "" } else { "$dir/$path" }
+    let full = std.path.normalize(p.replace("\\", "/"))
+    // A bare name such as `out` is more often a misread than a file; Makefile and LICENSE are files.
+    let name = leaf(full)
+    if name.is_empty() || (!name.contains(".") && !(name.byte(0) >= 65 && name.byte(0) <= 90)) { return "" }
+    if full.starts_with("/tmp/") || full.starts_with("/var/tmp/") || full.contains("/scratchpad/") { "" } else { full }
+}
+
+pub fn shell_writes(cmd: str, cwd: str) -> Vec<ShellWrite> {
+    let out = Vec.new<ShellWrite>()
+    let dir = cwd.replace("\\", "/")
+    let lines = cmd.lines()
+    let n = 0u64
+    let quote = 0u8
+    while n < lines.len() {
+        let line = lines[n].clone()
+        n += 1
+        let body = 0u64
+        if heredoc(line) is .Some(end) {
+            while n < lines.len() && lines[n].trim() != end { body += 1; n += 1 }
+            n += 1
+        }
+        let words = split_line(line, mut quote)
+        let first = ""
+        let last = ""
+        let in_place = false
+        let place = 0u64
+        for i in 0..words.len() + 1 {
+            let done = i == words.len() || words[i] is .Break
+            if done {
+                if first == "cd" && !last.is_empty() { dir = if is_rooted(last) { last.clone() } else { "$dir/$last" } }
+                if first == "cd" && last.is_empty() && place > 1 { dir = "" }
+                if in_place || first == "tee" { add_write(mut out, settle(last, dir), body) }
+                first = ""
+                last = ""
+                in_place = false
+                place = 0
+                continue
+            }
+            match words[i] {
+                .Into => if i + 1 < words.len() && words[i + 1] is .Plain(text) { add_write(mut out, settle(text, dir), body) }
+                .Plain(text) => {
+                    if i > 0 && words[i - 1] is .Into { continue }
+                    if place == 0 { first = text.clone() } else {
+                        if first == "sed" && (text.starts_with("-i") || text == "--in-place") { in_place = true }
+                        last = text.clone()
+                    }
+                    place += 1
+                }
+                .Break => ()
+            }
+        }
+    }
+    out
+}
+
+fn add_write(mut out: Vec<ShellWrite>, move path: str, lines: u64) {
+    if path.is_empty() { return }
+    for w in mut out { if w.path == path { w.lines += lines; return } }
+    out.push(ShellWrite { path, lines })
+}

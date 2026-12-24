@@ -1,0 +1,115 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.21"
+  # Plain x86-64, so releases also run on older CPUs.
+  BLOOD_CPU: generic
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x64 }
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: windows-latest, name: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o /tmp/install.sh
+          sh /tmp/install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION -SkipDoctor
+          "$HOME\.blood\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Link the static C runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The linker asks for the DLL runtime by name. Handing it the static libraries under
+          # those names makes an exe that needs no Visual C++ package.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vc = (Get-ChildItem "$vs\VC\Tools\MSVC" | Sort-Object Name | Select-Object -Last 1).FullName
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Lib"
+          $sdk = (Get-ChildItem $kits -Directory | Where-Object { Test-Path "$($_.FullName)\ucrt\x64\libucrt.lib" } | Sort-Object Name | Select-Object -Last 1).FullName
+          $static = "$env:RUNNER_TEMP\static"
+          New-Item -ItemType Directory $static | Out-Null
+          Copy-Item "$vc\lib\x64\libcmt.lib" "$static\msvcrt.lib"
+          Copy-Item "$vc\lib\x64\libvcruntime.lib" "$static\vcruntime.lib"
+          Copy-Item "$sdk\ucrt\x64\libucrt.lib" "$static\ucrt.lib"
+          "LIB=$static;$sdk\um\x64;$sdk\ucrt\x64;$vc\lib\x64" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - run: blood pkg lock
+      - run: blood check
+      - run: blood test
+      - run: blood build splatter.main -o splatter${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      - name: Try it
+        shell: bash
+        run: |
+          ./splatter --version
+          ./splatter report --demo 140
+          ./splatter frame --demo 140 --size 120x36 > frame.txt
+          test "$(wc -l < frame.txt)" -eq 36
+          ./splatter poster poster-${{ matrix.name }}.png --demo 140
+
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir -p out/splatter
+          cp README.md LICENSE out/splatter/
+          cp splatter* out/splatter/ 2>/dev/null || true
+          cd out
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "splatter-${{ matrix.name }}.zip" splatter; else tar czf "splatter-${{ matrix.name }}.tar.gz" splatter; fi
+          rm -r splatter
+          cp ../poster-*.png .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splatter-${{ matrix.name }}
+          path: out/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          rm -f poster-*.png
+          sha256sum splatter-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Splatter ${GITHUB_REF_NAME#v}" --generate-notes splatter-* SHA256SUMS.txt

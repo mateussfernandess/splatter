@@ -1,0 +1,109 @@
+/// Finds Claude Code transcripts and follows them as they grow.
+namespace splatter
+
+/// One transcript file and how far it has been read. `rest` is a line still being written.
+pub struct Tail { path: str, at: u64 = 0, rest: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Reads whatever the file gained since the last call and feeds each whole line to `c`.
+/// Returns whether anything was fed. A file that can't be read now is tried again next time.
+pub fn Tail.poll(mut t: Tail, mut c: Case) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(t.path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size < t.at { t.at = 0; t.rest.clear() }
+        let fed = false
+        while t.at < size {
+            let n = std.sys.Fs.read_at(fd, t.at, std.num.min(size - t.at, 1_048_576), mut t.rest)?
+            if n == 0 { break }
+            t.at += n
+            let all: [u8] = t.rest.view_of()
+            let from = 0u64
+            for i in 0..all.len() { if all[i] == 10 { c.feed(all[from..i]); from = i + 1; fed = true } }
+            let left = all[from..all.len()].to_vec()
+            t.rest.clear()
+            t.rest.push_bytes(left)
+        }
+        fed
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub struct Found { path: str, modified: i64 }
+
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) { return .Some(h.clone()) }
+    std.sys.Env.var_non_empty("USERPROFILE")
+}
+
+/// Where Claude Code keeps its transcripts, one folder per project.
+pub fn projects_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(d) { return .Some("$d/projects") }
+    match home_dir() { .Some(h) => .Some("$h/.claude/projects"), .None => .None }
+}
+
+/// The folder name Claude Code gives a project: every byte that isn't a letter or digit becomes `-`.
+pub fn project_slug(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for ch in path.chars() {
+        let v = ch.to_u64().to_u32()
+        let keep = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+        out.push_byte(if keep { v.to_u8() } else { 45 })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn sessions_in(dir: str, mut out: Vec<Found>) needs { std.sys.Fs } {
+    let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in list {
+        if !e.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${e.name}"
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        if st.len > 0 { out.push(Found { path: move path, modified: st.modified.ns }) }
+    }
+}
+
+/// Every session, newest first; those of the project at `cwd` come before all others.
+pub fn find_sessions(root: str, cwd: str) -> Vec<Found> needs { std.sys.Fs } {
+    let here = Vec.new<Found>()
+    let rest = Vec.new<Found>()
+    let slug = project_slug(cwd)
+    let dirs = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return here }
+    for d in dirs {
+        if d.name == slug { sessions_in("$root/${d.name}", mut here) } else { sessions_in("$root/${d.name}", mut rest) }
+    }
+    here.sort_by { a, b => b.modified.cmp(a.modified) }
+    rest.sort_by { a, b => b.modified.cmp(a.modified) }
+    for f in move rest { here.push(move f) }
+    here
+}
+
+/// A session's own file plus one for each subagent it started.
+pub fn subagent_files(session_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if !session_path.ends_with(".jsonl") { return out }
+    let dir = "${session_path[0..session_path.len() - 6]}/subagents"
+    let list = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in list { if e.name.ends_with(".jsonl") { out.push("$dir/${e.name}") } }
+    out
+}
+
+/// The open case: its files and what has been read from them.
+pub struct Desk { path: str, tails: Vec<Tail>, case: Case }
+
+pub fn Desk.open(path: str) -> Desk needs { std.sys.Fs } {
+    let d = Desk { path: path.clone(), tails: [Tail { path: path.clone() }], case: Case {} }
+    d.refresh()
+    d
+}
+
+/// Looks for new subagents, then reads every file's new lines.
+pub fn Desk.refresh(mut d: Desk) -> bool needs { std.sys.Fs } {
+    for p in move subagent_files(d.path) {
+        let known = false
+        for t in d.tails { if t.path == p { known = true } }
+        if !known { d.tails.push(Tail { path: move p }) }
+    }
+    let fed = false
+    for i in 0..d.tails.len() { if d.tails[i].poll(mut d.case) { fed = true } }
+    fed
+}

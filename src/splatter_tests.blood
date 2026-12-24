@@ -1,0 +1,235 @@
+namespace splatter
+
+fn demo_case(n: u64) -> Case {
+    let c = Case {}
+    let d = Demo.new(DEMO_BASE)
+    for _ in 0..n { for l in d.next() { c.feed(l) } }
+    c
+}
+
+fn edit_line(id: str, path: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T03:00:00.000Z\",\"cwd\":\"/p\",\"message\":{\"id\":\"m$id\",\"usage\":{\"output_tokens\":10},\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Edit\",\"input\":{\"file_path\":\"$path\"}}]}}"
+}
+fn result_line(id: str, bad: bool, extra: str = "") -> str {
+    "{\"type\":\"user\",\"timestamp\":\"2026-12-24T03:00:05.000Z\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"is_error\":$bad}]}$extra}"
+}
+fn bash_line(id: str, cmd: str) -> str {
+    "{\"type\":\"assistant\",\"timestamp\":\"2026-12-24T03:00:00.000Z\",\"message\":{\"id\":\"m$id\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"Bash\",\"input\":{\"command\":\"$cmd\"}}]}}"
+}
+
+test "an edit bleeds only once its result arrives" {
+    let c = Case {}
+    c.feed(edit_line("a", "/p/src/x.ts"))
+    assert c.edits == 0
+    c.feed(result_line("a", false, ",\"toolUseResult\":{\"structuredPatch\":[{\"lines\":[\"+a\",\"+b\",\"-c\",\" d\"]}]}"))
+    assert c.edits == 1
+    assert c.stains[0].name == "src/x.ts"
+    assert c.stains[0].added == 2
+    assert c.stains[0].removed == 1
+    // The same result again changes nothing.
+    c.feed(result_line("a", false))
+    assert c.edits == 1
+}
+
+test "a failed edit is an error, not a stain" {
+    let c = Case {}
+    c.feed(edit_line("a", "/p/x.ts"))
+    c.feed(result_line("a", true))
+    assert c.edits == 0
+    assert c.errors == 1
+    assert c.ranked().is_empty()
+}
+
+test "a new file counts its lines" {
+    let c = Case {}
+    c.feed(edit_line("a", "/p/x.ts"))
+    c.feed(result_line("a", false, ",\"toolUseResult\":{\"type\":\"create\",\"content\":\"one\\ntwo\\nthree\",\"structuredPatch\":[]}"))
+    assert c.added == 3
+}
+
+test "a reply written as several lines spends its tokens once" {
+    let c = Case {}
+    for n in 0..3 { c.feed("{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":${10 + n},\"cache_read_input_tokens\":100},\"content\":[]}}") }
+    assert c.tok_out == 12
+    assert c.tok_in == 5
+    assert c.tok_read == 100
+}
+
+test "a failing test run turns the wall red and a passing one clears it" {
+    let c = Case {}
+    c.feed(bash_line("a", "cd web && npx jest src"))
+    c.feed(result_line("a", true))
+    assert c.red && c.tests == 1 && c.tests_failed == 1
+    c.feed(bash_line("b", "npm test"))
+    c.feed(result_line("b", false))
+    assert !c.red && c.tests == 2 && c.tests_failed == 1
+}
+
+test "a commit is a slide, unless it failed" {
+    let c = Case {}
+    c.feed(bash_line("a", "git add -A && git commit -q -m x"))
+    c.feed(result_line("a", false))
+    c.feed(bash_line("b", "git commit -m y"))
+    c.feed(result_line("b", true))
+    assert c.commits == 1
+}
+
+test "test commands are matched as whole words" {
+    assert is_test_command("cargo test --all")
+    assert is_test_command("python -m pytest -q")
+    assert !is_test_command("echo suggest")
+    assert !is_test_command("cat latest.json")
+    assert !is_test_command("ls my-jest-notes")
+}
+
+test "harness messages are not prompts" {
+    let c = Case {}
+    c.feed("{\"type\":\"user\",\"message\":{\"content\":\"<system-reminder>x</system-reminder>\"}}")
+    c.feed("{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"hidden\"}}")
+    c.feed("{\"type\":\"user\",\"message\":{\"content\":\"fix it\"}}")
+    assert c.prompts == 1
+}
+
+test "broken lines are counted, never fatal" {
+    let c = Case {}
+    c.feed("{\"type\":\"assistant\",\"message\":")
+    c.feed("not json at all")
+    c.feed("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"}]}}")
+    assert c.bad_lines == 2
+    assert c.lines == 3
+}
+
+test "windows and unix paths are shortened alike" {
+    assert short_path("C:\\work\\shop\\src\\a.ts", "C:\\work\\shop") == "src/a.ts"
+    assert short_path("/work/shop/src/a.ts", "/work/shop") == "src/a.ts"
+    assert short_path("/work/shopping/a.ts", "/work/shop") == "/work/shopping/a.ts"
+    assert leaf("src/a.ts") == "a.ts"
+    assert project_slug("C:\\work\\my_shop") == "C--work-my-shop"
+    assert project_slug("/home/user") == "-home-user"
+}
+
+test "numbers and times are short" {
+    assert human(950) == "950"
+    assert human(1234) == "1.2k"
+    assert human(66_210) == "66.2k"
+    assert human(199_999) == "199k"
+    assert human(7_300_000) == "7.3M"
+    assert clock(65_000) == "01:05"
+    assert clock(3_725_000) == "1:02:05"
+    assert clock(-5) == "00:00"
+}
+
+test "the same file always bleeds the same way" {
+    let a = demo_case(60)
+    let b = demo_case(60)
+    assert frame_text(a, Look { now_ms: a.last_ms, live: false }, 120, 36) == frame_text(b, Look { now_ms: b.last_ms, live: false }, 120, 36)
+}
+
+test "a stain grows with its edits and never leaves the wall" {
+    let c = demo_case(400)
+    let k = crowd_scale(c, 160.0)
+    for t in c.stains {
+        let r = stain_radius(t) * k
+        let (x, y) = place(t, r, 160.0)
+        assert x - r >= 0.0 && x + r <= 160.0
+        assert y - r >= 0.0 && y + r <= 100.0
+    }
+    let order = c.ranked()
+    for i in 1..order.len() { assert c.stains[order[i - 1]].edits >= c.stains[order[i]].edits }
+}
+
+test "every size draws without a trap" {
+    for n in [0u64, 1, 140] {
+        let c = demo_case(n)
+        for size in [(30u64, 8u64), (31, 9), (80, 24), (91, 20), (92, 12), (92, 24), (200, 60)] {
+            for s in 0..3u64 {
+                let text = frame_text(c, Look { now_ms: c.last_ms + 5000, live: true, selected: if s == 0 { .None } else { .Some(s * 9) } }, size.0, size.1)
+                assert text.lines().len() == size.1
+            }
+        }
+    }
+}
+
+test "names from the transcript can't move the cursor" {
+    let c = Case {}
+    c.feed(edit_line("a", "/p/\\u001b[2Jevil.ts"))
+    c.feed(result_line("a", false))
+    let text = frame_text(c, Look { now_ms: 0, live: false }, 120, 30)
+    assert !text.contains("\x1b[2J")
+    assert text.contains("evil.ts")
+}
+
+test "a growing file is read once, a half line waits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        let whole = "${edit_line("a", "/p/x.ts")}\n${result_line("a", false)}\n"
+        let half = "${whole}{\"type\":\"us"
+        std.sys.write_text("/s/a.jsonl", half)?
+        let d = Desk.open("/s/a.jsonl")
+        assert d.case.edits == 1
+        assert !d.refresh()
+        assert d.case.lines == 2
+        std.sys.write_text("/s/a.jsonl", "${half}er\",\"message\":{\"content\":\"hi\"}}\n")?
+        assert d.refresh()
+        assert d.case.prompts == 1
+        assert d.case.lines == 3
+        assert d.case.bad_lines == 0
+    }
+}
+
+test "this folder's sessions come first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c/-other")?
+        std.sys.Fs.make_dir_all("/c/-my-app")?
+        std.sys.write_text("/c/-other/new.jsonl", "{}\n")?
+        std.sys.write_text("/c/-my-app/mine.jsonl", "{}\n")?
+        std.sys.write_text("/c/-my-app/empty.jsonl", "")?
+        std.sys.write_text("/c/-my-app/notes.txt", "x")?
+        let list = find_sessions("/c", "/my/app")
+        assert list.len() == 2
+        assert list[0].path == "/c/-my-app/mine.jsonl"
+    }
+}
+
+test "sizes are read as COLSxROWS" {
+    assert parse_size("120x40") == Option.Some((120u64, 40u64))
+    assert parse_size("120") is .None
+    assert parse_size("5x5") is .None
+    assert parse_size("x") is .None
+}
+
+test "the report names the worst file" {
+    let text = report(demo_case(140))
+    assert text.contains("1. src/checkout/cart.ts: 31 edits")
+    assert text.contains("most of the blood is on src/checkout/cart.ts")
+    assert report(Case {}).contains("no file edited")
+}
+
+fn wrote(cmd: str) -> str {
+    let out = ""
+    for w in shell_writes(cmd, "/p") { out.push("${w.path}:${w.lines} ") }
+    out
+}
+
+test "files written from the shell are found" {
+    assert wrote("cat > src/a.ts <<'E'\none\ntwo > three\nE\nls") == "/p/src/a.ts:2 "
+    assert wrote("cd web && echo hi >> notes.md") == "/p/web/notes.md:0 "
+    assert wrote("sed -i 's/a/b/' src/x.ts && npm test") == "/p/src/x.ts:0 "
+    assert wrote("echo hi | tee out.txt") == "/p/out.txt:0 "
+    assert wrote("cat > a.ts <<E\n1\nE\ncat > a.ts <<E\n2\nE") == "/p/a.ts:2 "
+}
+
+test "shell noise leaves no stain" {
+    assert wrote("npm test > /dev/null 2>&1") == ""
+    assert wrote("make 2> err.log") == ""
+    assert wrote("jq 'select(.a\n > b.txt)' in.json") == ""
+    assert wrote("python3 -c \"\nx=[r for r in d if r[\\\"at\\\"]>2026]\n\"") == ""
+    assert wrote("awk 'x\n > y' && echo z > real.txt") == "/p/real.txt:0 "
+    assert wrote("cat a.ts | grep '>' | head") == ""
+    assert wrote("echo x > /tmp/scratch") == ""
+    assert wrote("echo x > $$OUT/file && rm *") == ""
+    assert wrote("# cat > a.ts") == ""
+    assert wrote("cd $$D && echo x > a.ts") == ""
+    assert wrote("sed -n 1,5p a.ts") == ""
+    assert wrote("python3 - <<'E'\nopen('x','w') > y\nE") == ""
+}
